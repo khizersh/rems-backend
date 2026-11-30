@@ -11,6 +11,7 @@ import com.rem.backend.enums.StockRefType;
 import com.rem.backend.purchasemanagement.entity.grn.Grn;
 import com.rem.backend.purchasemanagement.entity.grn.GrnItems;
 import com.rem.backend.purchasemanagement.repository.ExpenseRepo;
+import com.rem.backend.purchasemanagement.repository.ItemsRepo;
 import com.rem.backend.projectmanagement.entity.Project;
 import com.rem.backend.projectmanagement.repository.ProjectRepo;
 import com.rem.backend.warehousemanagement.repo.ExpenseItemRepository;
@@ -41,6 +42,7 @@ public class WarehouseIntegrationService {
     private final WarehouseRepository warehouseRepository;
     private final StockRepository stockRepository;
     private final ProjectRepo projectRepo;
+    private final ItemsRepo itemsRepo;
     private final JournalEntryService journalEntryService;
 
     /**
@@ -245,12 +247,27 @@ public class WarehouseIntegrationService {
             if (!Boolean.TRUE.equals(warehouse.getActive())) {
                 throw new IllegalArgumentException("Cannot issue material from an inactive warehouse");
             }
+            if (!itemsRepo.findById(itemId)
+                    .filter(item -> item.getOrganizationId().equals(warehouse.getOrganizationId()))
+                    .isPresent()) {
+                throw new IllegalArgumentException("Item not found or does not belong to the warehouse organization");
+            }
             Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
                     .orElseThrow(() -> new IllegalArgumentException("No stock available for this item in the warehouse"));
-            if (stock.getAvgRate() == null || stock.getAvgRate().signum() < 0) {
+            BigDecimal issuableQuantity = stock.getInvoicedQuantity().subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
+            BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(stock.getInvoicedQuantity()).max(BigDecimal.ZERO);
+            if (quantity.compareTo(issuableQuantity) > 0) {
+                throw new IllegalArgumentException(String.format(
+                        "Only invoiced stock can be issued. Requested quantity: %s, invoiced available quantity: %s, uninvoiced physical quantity: %s.",
+                        quantity.stripTrailingZeros().toPlainString(),
+                        issuableQuantity.stripTrailingZeros().toPlainString(),
+                        uninvoicedQuantity.stripTrailingZeros().toPlainString()));
+            }
+            if (stock.getAvgRate() == null || stock.getAvgRate().signum() < 0
+                    || stock.getInvoicedQuantity().signum() <= 0) {
                 throw new IllegalArgumentException("Warehouse stock valuation is invalid");
             }
-            BigDecimal issueAmount = quantity.multiply(stock.getAvgRate()).setScale(4, RoundingMode.HALF_UP);
+            BigDecimal issueAmount = inventoryService.getMovementValue(stock, quantity);
 
             Project project = null;
             if (projectId != null) {
@@ -261,7 +278,7 @@ public class WarehouseIntegrationService {
                         .orElseThrow(() -> new IllegalArgumentException("Project not found or does not belong to the warehouse organization"));
             }
 
-            Long refId = projectId != null ? projectId : System.currentTimeMillis();
+            Long refId = System.currentTimeMillis();
             String materialIssueRemarks = "Material issue to project " + projectId +
                                         (remarks != null ? " - " + remarks : "");
 
@@ -272,7 +289,8 @@ public class WarehouseIntegrationService {
                 StockRefType.MATERIAL_ISSUE,
                 refId,
                 materialIssueRemarks,
-                loggedInUser
+                loggedInUser,
+                projectId
             );
 
             log.info("Material issued: Warehouse={}, Item={}, Qty={}, Project={}",

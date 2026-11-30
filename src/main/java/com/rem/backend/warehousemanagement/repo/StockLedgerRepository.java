@@ -11,6 +11,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 @Repository
 public interface StockLedgerRepository extends JpaRepository<StockLedger, Long> {
@@ -22,6 +23,22 @@ public interface StockLedgerRepository extends JpaRepository<StockLedger, Long> 
     Page<StockLedger> findByWarehouseIdAndItemIdOrderByTxnDateDesc(Long warehouseId, Long itemId, Pageable pageable);
 
     List<StockLedger> findByRefTypeAndRefId(StockRefType refType, Long refId);
+
+    @Query(value = """
+        SELECT sl.id
+        FROM stock_ledger sl
+        WHERE sl.warehouse_id = :warehouseId
+          AND sl.item_id = :itemId
+          AND sl.ref_type IN (:movementTypes)
+          AND sl.qty_out > 0
+        ORDER BY sl.id
+        LIMIT 1
+        FOR UPDATE
+        """, nativeQuery = true)
+    Optional<Long> findDownstreamMovementForUpdate(
+            @Param("warehouseId") Long warehouseId,
+            @Param("itemId") Long itemId,
+            @Param("movementTypes") List<String> movementTypes);
 
     Page<StockLedger> findByRefTypeAndRefId(StockRefType refType, Long refId, Pageable pageable);
 

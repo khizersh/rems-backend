@@ -138,6 +138,8 @@ public class GrnService {
                 newGrnItem.setItemId(poItem.getItems().getId());
                 newGrnItem.setQuantityReceived(grnItem.getQuantityReceived());
                 newGrnItem.setQuantityInvoiced(0.0);
+                newGrnItem.setQuantityReturned(0.0);
+                newGrnItem.setInvoiceStatus(GrnInvoiceStatus.NOT_INVOICED);
                 newGrnItem.setCreatedBy(loggedInUser);
                 newGrnItem.setUpdatedBy(loggedInUser);
                 newGrnItem.setCreatedDate(now);
@@ -218,6 +220,10 @@ public class GrnService {
 
             if ( existingGrn.getStatus() == GrnStatus.CANCELLED) {
                 throw new IllegalArgumentException("Cannot update closed or cancelled GRN");
+            }
+            if (existingGrn.getInvoiceStatus() != null
+                    && existingGrn.getInvoiceStatus() != GrnInvoiceStatus.NOT_INVOICED) {
+                throw new IllegalArgumentException("Cannot update a GRN with invoiced quantities. Reverse vendor invoices first.");
             }
 
             // ===========================
@@ -322,6 +328,8 @@ public class GrnService {
                 newGrnItem.setItemId(poItem.getItems().getId());
                 newGrnItem.setQuantityReceived(grnItem.getQuantityReceived());
                 newGrnItem.setQuantityInvoiced(0.0);
+                newGrnItem.setQuantityReturned(0.0);
+                newGrnItem.setInvoiceStatus(GrnInvoiceStatus.NOT_INVOICED);
                 newGrnItem.setCreatedBy(loggedInUser);
                 newGrnItem.setUpdatedBy(loggedInUser);
                 newGrnItem.setCreatedDate(now);
@@ -395,6 +403,10 @@ public class GrnService {
 
             if (existingGrn.getStatus() == GrnStatus.CANCELLED) {
                 throw new IllegalArgumentException("Cannot update cancelled GRN");
+            }
+            if (existingGrn.getInvoiceStatus() != null
+                    && existingGrn.getInvoiceStatus() != GrnInvoiceStatus.NOT_INVOICED) {
+                throw new IllegalArgumentException("Cannot update a GRN with invoiced quantities. Reverse vendor invoices first.");
             }
 
             // ✅ IMPORTANT FOR ACCOUNTING
@@ -543,6 +555,8 @@ public class GrnService {
                 newGrnItem.setItemId(poItem.getItems().getId());
                 newGrnItem.setQuantityReceived(grnItem.getQuantityReceived());
                 newGrnItem.setQuantityInvoiced(0.0);
+                newGrnItem.setQuantityReturned(0.0);
+                newGrnItem.setInvoiceStatus(GrnInvoiceStatus.NOT_INVOICED);
                 newGrnItem.setCreatedBy(loggedInUser);
                 newGrnItem.setUpdatedBy(loggedInUser);
                 newGrnItem.setCreatedDate(now);
@@ -1151,14 +1165,21 @@ public class GrnService {
                     );
                 }
 
-                // Categorize item status
-                if (quantityInvoiced == 0) {
+                GrnInvoiceStatus itemStatus;
+                if (quantityInvoiced <= 0.00000001) {
                     notInvoicedCount++;
-                } else if (quantityInvoiced.equals(quantityReceived)) {
+                    itemStatus = GrnInvoiceStatus.NOT_INVOICED;
+                } else if (Math.abs(quantityInvoiced - quantityReceived) <= 0.00000001) {
                     fullyInvoicedCount++;
+                    itemStatus = GrnInvoiceStatus.FULLY_INVOICED;
                 } else {
                     partiallyInvoicedCount++;
+                    itemStatus = GrnInvoiceStatus.PARTIALLY_INVOICED;
                 }
+                item.setInvoiceStatus(itemStatus);
+                item.setUpdatedBy(loggedInUser);
+                item.setUpdatedDate(LocalDateTime.now());
+                grnItemsRepo.save(item);
             }
 
             // Determine GRN level status

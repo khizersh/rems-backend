@@ -22,5 +22,7 @@ public class StockAdjustmentRequestDTO {
     @NotNull(message = "Increase flag is required")
     private Boolean increase;
 
+    private BigDecimal rate;
+
     private String remarks;
 }

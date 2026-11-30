@@ -24,8 +24,14 @@ public class StockLedger {
     @Column(nullable = false)
     private Long warehouseId;
 
+    private Long organizationId;
+
+    private Long destinationWarehouseId;
+
     @Column(nullable = false)
     private Long itemId;
+
+    private Long projectId;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
@@ -33,6 +39,11 @@ public class StockLedger {
 
     @Column(nullable = false)
     private Long refId;
+
+    private Long reversalOfMovementId;
+
+    @Column(nullable = false)
+    private String status = "POSTED";
 
     @Column(nullable = false)
     private LocalDateTime txnDate;

@@ -2820,8 +2820,7 @@ public class JournalEntryService {
                  * instead of detecting only through projectId.
                  */
                 boolean directlyConsumedToProject =
-                        grn.getProjectId() != null
-                                && grn.getProjectId() > 0;
+                        grn.getReceiptType() == ReceiptType.DIRECT;
 
                 if (directlyConsumedToProject) {
                     inventoryAccount =

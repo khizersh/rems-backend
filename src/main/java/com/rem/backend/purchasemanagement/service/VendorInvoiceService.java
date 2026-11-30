@@ -10,6 +10,12 @@ import com.rem.backend.purchasemanagement.repository.*;
 import com.rem.backend.projectmanagement.repository.ProjectRepo;
 import com.rem.backend.vendormanagement.repository.VendorAccountRepo;
 import com.rem.backend.accountingmanagement.service.JournalEntryService;
+import com.rem.backend.enums.ReceiptType;
+import com.rem.backend.enums.StockRefType;
+import com.rem.backend.warehousemanagement.repo.StockLedgerRepository;
+import com.rem.backend.warehousemanagement.repo.StockRepository;
+import com.rem.backend.warehousemanagement.repo.WarehouseRepository;
+import com.rem.backend.warehousemanagement.service.InventoryService;
 import com.rem.backend.utility.ResponseMapper;
 import com.rem.backend.utility.Responses;
 import com.rem.backend.utility.ValidationService;
@@ -20,6 +26,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -39,6 +46,10 @@ public class VendorInvoiceService {
     private final ItemsRepo itemsRepo;
     private final GrnService grnService;
     private final JournalEntryService journalEntryService;
+    private final InventoryService inventoryService;
+    private final StockLedgerRepository stockLedgerRepository;
+    private final WarehouseRepository warehouseRepository;
+    private final StockRepository stockRepository;
 
     // ==================== 1. CREATE INVOICE AGAINST GRN ====================
     @Transactional
@@ -65,11 +76,22 @@ public class VendorInvoiceService {
 
             PurchaseOrder po = poRepository.findById(grn.getPoId())
                     .orElseThrow(() -> new IllegalArgumentException("Purchase Order not found"));
+            if (!Objects.equals(po.getOrgId(), grn.getOrgId())
+                    || !Objects.equals(po.getVendorId(), grn.getVendorId())) {
+                throw new IllegalArgumentException("GRN and Purchase Order organization/vendor ownership does not match");
+            }
+            if (grn.getReceiptType() == ReceiptType.STOCK) {
+                if (grn.getWarehouseId() == null || !warehouseRepository.findById(grn.getWarehouseId())
+                        .filter(warehouse -> Objects.equals(warehouse.getOrganizationId(), grn.getOrgId()))
+                        .isPresent()) {
+                    throw new IllegalArgumentException("GRN warehouse does not belong to the GRN organization");
+                }
+            }
 
             // ===========================
             // 3️⃣ Validate Invoice Quantities Against GRN (Prevent invoice qty > GRN qty)
             // ===========================
-            List<GrnItems> grnItems = grnItemsRepo.findByGrnId(grn.getId());
+            List<GrnItems> grnItems = grnItemsRepo.findByGrnIdForUpdate(grn.getId());
             Map<Long, GrnItems> grnItemMap = new HashMap<>();
             for (GrnItems item : grnItems) {
                 grnItemMap.put(item.getId(), item);
@@ -90,9 +112,16 @@ public class VendorInvoiceService {
                 if (grnItem == null) {
                     throw new IllegalArgumentException("GRN Item not found with id: " + invoiceItem.getGrnItemId());
                 }
+                if (!Objects.equals(grnItem.getGrnId(), grn.getId())
+                        || !itemsRepo.findById(grnItem.getItemId())
+                            .filter(item -> Objects.equals(item.getOrganizationId(), grn.getOrgId()))
+                            .isPresent()) {
+                    throw new IllegalArgumentException("GRN item does not belong to the invoice organization");
+                }
 
                 // Calculate already invoiced quantity for this GRN item
-                Double alreadyInvoiced = vendorInvoiceItemRepo.getTotalInvoicedQuantityByGrnItemId(invoiceItem.getGrnItemId());
+                Double alreadyInvoiced = grnItem.getQuantityInvoiced();
+                if (alreadyInvoiced == null) alreadyInvoiced = 0.0;
                 Double pendingInvoiceQty = grnItem.getQuantityReceived() - alreadyInvoiced;
 
                 if (invoiceItem.getQuantity() > pendingInvoiceQty) {
@@ -151,6 +180,16 @@ public class VendorInvoiceService {
                 grnItem.setUpdatedBy(loggedInUser);
                 grnItem.setUpdatedDate(now);
                 grnItemsRepo.save(grnItem);
+
+                if (grn.getReceiptType() == ReceiptType.STOCK && grn.getWarehouseId() != null) {
+                    inventoryService.confirmInvoicedStock(
+                            grn.getWarehouseId(),
+                            grnItem.getItemId(),
+                            BigDecimal.valueOf(invoiceItem.getQuantity()),
+                            BigDecimal.valueOf(invoiceItem.getRate()),
+                            invoice.getId(),
+                            loggedInUser);
+                }
             }
 
 
@@ -312,27 +351,43 @@ public class VendorInvoiceService {
             }
 
             // ===========================
-            // 3️⃣ Basic Validations
-            // ===========================
-            ValidationService.validate(invoiceInput.getTotalAmount(), "Total Amount");
-
-            if (invoiceInput.getInvoiceItemList() == null || invoiceInput.getInvoiceItemList().isEmpty()) {
-                throw new IllegalArgumentException("Invoice must contain at least one item");
-            }
-
-            // ===========================
             // 4️⃣ Fetch and Validate GRN
             // ===========================
             Grn grn = grnRepo.findById(existingInvoice.getGrnId())
                     .orElseThrow(() -> new IllegalArgumentException("GRN not found"));
+            List<GrnItems> grnItems = grnItemsRepo.findByGrnIdForUpdate(grn.getId());
 
             // ===========================
             // 5️⃣ Rollback Previous Invoice Quantities from GRN Items
             // ===========================
             List<VendorInvoiceItem> oldInvoiceItems = vendorInvoiceItemRepo.findByInvoiceId(invoiceId);
+            if (hasDependentStockMovement(grn, oldInvoiceItems)) {
+                if (hasFinancialInvoiceChanges(existingInvoice, invoiceInput, oldInvoiceItems)) {
+                    throw new IllegalArgumentException(
+                            "Vendor invoice cannot be modified because its inventory has already been issued, transferred, or adjusted. Reverse the dependent stock movements first.");
+                }
+                updateNonFinancialInvoiceFields(existingInvoice, invoiceInput, loggedInUser, now);
+                return ResponseMapper.buildResponse(Responses.SUCCESS, "Invoice updated successfully");
+            }
+
+            ValidationService.validate(invoiceInput.getTotalAmount(), "Total Amount");
+            if (invoiceInput.getInvoiceItemList() == null || invoiceInput.getInvoiceItemList().isEmpty()) {
+                throw new IllegalArgumentException("Invoice must contain at least one item");
+            }
+
             for (VendorInvoiceItem oldItem : oldInvoiceItems) {
                 GrnItems grnItem = grnItemsRepo.findById(oldItem.getGrnItemId())
                         .orElseThrow(() -> new IllegalArgumentException("GRN Item not found"));
+
+                if (grn.getReceiptType() == ReceiptType.STOCK && grn.getWarehouseId() != null) {
+                    inventoryService.reverseInvoicedStock(
+                            grn.getWarehouseId(),
+                            grnItem.getItemId(),
+                            BigDecimal.valueOf(oldItem.getQuantity()),
+                            BigDecimal.valueOf(oldItem.getRate()),
+                            existingInvoice.getId(),
+                            loggedInUser);
+                }
 
                 // Reduce the invoiced quantity
                 Double currentInvoiced = grnItem.getQuantityInvoiced() != null ? grnItem.getQuantityInvoiced() : 0.0;
@@ -340,6 +395,7 @@ public class VendorInvoiceService {
                 grnItem.setUpdatedBy(loggedInUser);
                 grnItem.setUpdatedDate(now);
                 grnItemsRepo.save(grnItem);
+
             }
 
             // ===========================
@@ -350,7 +406,6 @@ public class VendorInvoiceService {
             // ===========================
             // 7️⃣ Validate New Invoice Quantities Against GRN
             // ===========================
-            List<GrnItems> grnItems = grnItemsRepo.findByGrnId(grn.getId());
             Map<Long, GrnItems> grnItemMap = new HashMap<>();
             for (GrnItems item : grnItems) {
                 grnItemMap.put(item.getId(), item);
@@ -373,8 +428,8 @@ public class VendorInvoiceService {
                 }
 
                 // Calculate already invoiced quantity for this GRN item (after rollback)
-                Double alreadyInvoiced = vendorInvoiceItemRepo.getTotalInvoicedQuantityByGrnItemId(invoiceItem.getGrnItemId());
-                if (alreadyInvoiced == null) alreadyInvoiced = 0.0;
+                Double alreadyInvoiced = grnItem.getQuantityInvoiced() != null
+                        ? grnItem.getQuantityInvoiced() : 0.0;
                 Double pendingInvoiceQty = grnItem.getQuantityReceived() - alreadyInvoiced;
 
                 if (invoiceItem.getQuantity() > pendingInvoiceQty) {
@@ -430,6 +485,16 @@ public class VendorInvoiceService {
                 grnItem.setUpdatedBy(loggedInUser);
                 grnItem.setUpdatedDate(now);
                 grnItemsRepo.save(grnItem);
+
+                if (grn.getReceiptType() == ReceiptType.STOCK && grn.getWarehouseId() != null) {
+                    inventoryService.confirmInvoicedStock(
+                            grn.getWarehouseId(),
+                            grnItem.getItemId(),
+                            BigDecimal.valueOf(invoiceItem.getQuantity()),
+                            BigDecimal.valueOf(invoiceItem.getRate()),
+                            existingInvoice.getId(),
+                            loggedInUser);
+                }
             }
 
 // ===========================
@@ -476,6 +541,93 @@ public class VendorInvoiceService {
         } catch (Exception e) {
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
+    }
+
+    private boolean hasDependentStockMovement(
+            Grn grn,
+            List<VendorInvoiceItem> invoiceItems) {
+        if (grn.getReceiptType() != ReceiptType.STOCK || grn.getWarehouseId() == null) {
+            return false;
+        }
+        List<StockRefType> downstreamTypes = List.of(
+                StockRefType.MATERIAL_ISSUE,
+                StockRefType.TRANSFER,
+                StockRefType.ADJUSTMENT);
+        for (VendorInvoiceItem invoiceItem : invoiceItems) {
+            GrnItems grnItem = grnItemsRepo.findById(invoiceItem.getGrnItemId())
+                    .orElseThrow(() -> new IllegalArgumentException("GRN Item not found"));
+            stockRepository.findForUpdate(grn.getWarehouseId(), grnItem.getItemId())
+                    .orElseThrow(() -> new IllegalArgumentException("Invoice warehouse stock not found"));
+            if (stockLedgerRepository.findDownstreamMovementForUpdate(
+                    grn.getWarehouseId(), grnItem.getItemId(),
+                    downstreamTypes.stream().map(Enum::name).toList()).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasFinancialInvoiceChanges(
+            VendorInvoice existingInvoice,
+            VendorInvoice invoiceInput,
+            List<VendorInvoiceItem> existingItems) {
+        if (invoiceInput.getTotalAmount() != null
+                && Math.abs(invoiceInput.getTotalAmount() - existingInvoice.getTotalAmount()) > 0.00000001) {
+            return true;
+        }
+        if (invoiceInput.getGrnId() != null && !Objects.equals(invoiceInput.getGrnId(), existingInvoice.getGrnId())
+                || invoiceInput.getVendorId() != null && !Objects.equals(invoiceInput.getVendorId(), existingInvoice.getVendorId())
+                || invoiceInput.getPoId() != null && !Objects.equals(invoiceInput.getPoId(), existingInvoice.getPoId())
+                || invoiceInput.getOrgId() != null && !Objects.equals(invoiceInput.getOrgId(), existingInvoice.getOrgId())) {
+            return true;
+        }
+        if (invoiceInput.getInvoiceItemList() == null) {
+            return false;
+        }
+        if (invoiceInput.getInvoiceItemList().size() != existingItems.size()) {
+            return true;
+        }
+        List<VendorInvoiceItem> unmatched = new ArrayList<>(existingItems);
+        for (VendorInvoiceItem inputItem : invoiceInput.getInvoiceItemList()) {
+            int matchIndex = -1;
+            for (int i = 0; i < unmatched.size(); i++) {
+                VendorInvoiceItem existingItem = unmatched.get(i);
+                if (Objects.equals(inputItem.getGrnItemId(), existingItem.getGrnItemId())
+                        && closeEnough(inputItem.getQuantity(), existingItem.getQuantity())
+                        && closeEnough(inputItem.getRate(), existingItem.getRate())) {
+                    matchIndex = i;
+                    break;
+                }
+            }
+            if (matchIndex < 0) {
+                return true;
+            }
+            unmatched.remove(matchIndex);
+        }
+        return !unmatched.isEmpty();
+    }
+
+    private boolean closeEnough(Double left, Double right) {
+        return left != null && right != null && Math.abs(left - right) <= 0.00000001;
+    }
+
+    private void updateNonFinancialInvoiceFields(
+            VendorInvoice invoice,
+            VendorInvoice invoiceInput,
+            String loggedInUser,
+            LocalDateTime now) {
+        if (invoiceInput.getInvoiceNumber() != null && !invoiceInput.getInvoiceNumber().isEmpty()) {
+            invoice.setInvoiceNumber(invoiceInput.getInvoiceNumber());
+        }
+        if (invoiceInput.getInvoiceDate() != null) {
+            invoice.setInvoiceDate(invoiceInput.getInvoiceDate());
+        }
+        if (invoiceInput.getDueDate() != null) {
+            invoice.setDueDate(invoiceInput.getDueDate());
+        }
+        invoice.setUpdatedBy(loggedInUser);
+        invoice.setUpdatedDate(now);
+        vendorInvoiceRepo.save(invoice);
     }
 
     // ==================== HELPER: Generate Invoice Number ====================

@@ -27,6 +27,12 @@ public class Stock {
     private BigDecimal quantity = BigDecimal.ZERO;
 
     @Column(nullable = false, precision = 15, scale = 4)
+    private BigDecimal invoicedQuantity = BigDecimal.ZERO;
+
+    @Column(nullable = false, precision = 19, scale = 4)
+    private BigDecimal invoicedValue = BigDecimal.ZERO;
+
+    @Column(nullable = false, precision = 15, scale = 4)
     private BigDecimal reservedQuantity = BigDecimal.ZERO;
 
     @Column(nullable = true, precision = 15, scale = 4)

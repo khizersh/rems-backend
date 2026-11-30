@@ -6,6 +6,7 @@ import com.rem.backend.warehousemanagement.dto.StockSummaryDTO;
 import com.rem.backend.warehousemanagement.dto.StockTransferRequestDTO;
 import com.rem.backend.warehousemanagement.entity.Stock;
 import com.rem.backend.warehousemanagement.entity.Warehouse;
+import com.rem.backend.purchasemanagement.repository.ItemsRepo;
 import com.rem.backend.warehousemanagement.repo.StockRepository;
 import com.rem.backend.warehousemanagement.repo.WarehouseRepository;
 import com.rem.backend.utility.ResponseMapper;
@@ -30,6 +31,7 @@ public class StockService {
     private final StockRepository stockRepository;
     private final InventoryService inventoryService;
     private final WarehouseRepository warehouseRepository;
+    private final ItemsRepo itemsRepo;
     private final JournalEntryService journalEntryService;
 
     public Map<String, Object> getStockByWarehouse(Long warehouseId, Pageable pageable) {
@@ -84,8 +86,11 @@ public class StockService {
             ValidationService.validate(warehouseId, "Warehouse ID");
 
             List<Stock> stocks = stockRepository.findAvailableStockByWarehouse(warehouseId);
+            List<StockSummaryDTO> summaries = stocks.stream()
+                    .map(this::convertToSummaryDTO)
+                    .collect(Collectors.toList());
 
-            return ResponseMapper.buildResponse(Responses.SUCCESS, stocks);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, summaries);
 
         } catch (IllegalArgumentException e) {
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
@@ -99,8 +104,11 @@ public class StockService {
             ValidationService.validate(itemId, "Item ID");
 
             List<Stock> stocks = stockRepository.findAvailableStockByItem(itemId);
+            List<StockSummaryDTO> summaries = stocks.stream()
+                    .map(this::convertToSummaryDTO)
+                    .collect(Collectors.toList());
 
-            return ResponseMapper.buildResponse(Responses.SUCCESS, stocks);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, summaries);
 
         } catch (IllegalArgumentException e) {
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
@@ -168,35 +176,49 @@ public class StockService {
             ValidationService.validate(loggedInUser, "Logged in user");
             validateStockAdjustmentRequest(request);
 
-            // Capture the valuation rate before adjusting (increase uses existing avg rate, else zero)
+            Warehouse warehouse = warehouseRepository.findById(request.getWarehouseId())
+                    .orElseThrow(() -> new IllegalArgumentException("Warehouse not found"));
+            if (!Boolean.TRUE.equals(warehouse.getActive())) {
+                throw new IllegalArgumentException("Cannot adjust stock in an inactive warehouse");
+            }
+            if (!itemsRepo.findById(request.getItemId())
+                    .filter(item -> item.getOrganizationId().equals(warehouse.getOrganizationId()))
+                    .isPresent()) {
+                throw new IllegalArgumentException("Item not found or does not belong to the warehouse organization");
+            }
+
+            // Journal the same valuation rate that the stock adjustment uses.
             Stock existingStock = stockRepository
-                .findByWarehouseIdAndItemId(request.getWarehouseId(), request.getItemId())
+                .findForUpdate(request.getWarehouseId(), request.getItemId())
                 .orElse(null);
-            BigDecimal rate = existingStock != null ? existingStock.getAvgRate() : BigDecimal.ZERO;
+            BigDecimal amount = Boolean.TRUE.equals(request.getIncrease())
+                    ? request.getQuantity().multiply(request.getRate())
+                    : existingStock != null
+                        ? inventoryService.getMovementValue(existingStock, request.getQuantity())
+                        : BigDecimal.ZERO;
+            Long refId = System.currentTimeMillis();
 
             inventoryService.adjustStock(
                 request.getWarehouseId(),
                 request.getItemId(),
                 request.getQuantity(),
                 request.getIncrease(),
+                request.getRate(),
+                refId,
                 request.getRemarks(),
                 loggedInUser
             );
 
             // Book the inventory adjustment against the Adjustment account
-            Warehouse warehouse = warehouseRepository.findById(request.getWarehouseId()).orElse(null);
-            if (warehouse != null) {
-                double amount = request.getQuantity().multiply(rate).doubleValue();
-                journalEntryService.createJournalEntryForStockAdjustment(
-                    warehouse.getOrganizationId(),
-                    request.getWarehouseId(),
-                    request.getItemId(),
-                    null,
-                    amount,
-                    request.getIncrease(),
-                    loggedInUser
-                );
-            }
+            journalEntryService.createJournalEntryForStockAdjustment(
+                warehouse.getOrganizationId(),
+                request.getWarehouseId(),
+                request.getItemId(),
+                refId,
+                amount.doubleValue(),
+                request.getIncrease(),
+                loggedInUser
+            );
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, "Stock adjusted successfully");
 
@@ -214,6 +236,23 @@ public class StockService {
         try {
             ValidationService.validate(loggedInUser, "Logged in user");
             validateStockTransferRequest(request);
+
+            Warehouse sourceWarehouse = warehouseRepository.findById(request.getFromWarehouseId())
+                    .orElseThrow(() -> new IllegalArgumentException("Source warehouse not found"));
+            Warehouse destinationWarehouse = warehouseRepository.findById(request.getToWarehouseId())
+                    .orElseThrow(() -> new IllegalArgumentException("Destination warehouse not found"));
+            if (!Boolean.TRUE.equals(sourceWarehouse.getActive())
+                    || !Boolean.TRUE.equals(destinationWarehouse.getActive())) {
+                throw new IllegalArgumentException("Both warehouses must be active to transfer stock");
+            }
+            if (!sourceWarehouse.getOrganizationId().equals(destinationWarehouse.getOrganizationId())) {
+                throw new IllegalArgumentException("Warehouse transfers must remain within the same organization");
+            }
+            if (!itemsRepo.findById(request.getItemId())
+                    .filter(item -> item.getOrganizationId().equals(sourceWarehouse.getOrganizationId()))
+                    .isPresent()) {
+                throw new IllegalArgumentException("Item not found or does not belong to the warehouse organization");
+            }
 
             inventoryService.transferStock(
                 request.getFromWarehouseId(),
@@ -292,11 +331,26 @@ public class StockService {
         StockSummaryDTO summary = new StockSummaryDTO();
         summary.setWarehouseId(stock.getWarehouseId());
         summary.setItemId(stock.getItemId());
+        itemsRepo.findById(stock.getItemId()).ifPresent(item -> summary.setItemName(item.getName()));
+        BigDecimal issuableQuantity = stock.getInvoicedQuantity().subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
+        BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(stock.getInvoicedQuantity()).max(BigDecimal.ZERO);
+        BigDecimal issuableValue = stock.getInvoicedQuantity().signum() > 0
+                ? stock.getInvoicedValue().multiply(issuableQuantity)
+                    .divide(stock.getInvoicedQuantity(), 4, java.math.RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
         summary.setQuantity(stock.getQuantity());
+        summary.setPhysicalQuantity(stock.getQuantity());
+        summary.setInvoicedQuantity(stock.getInvoicedQuantity());
+        summary.setUninvoicedQuantity(uninvoicedQuantity);
+        summary.setIssuableQuantity(issuableQuantity);
         summary.setReservedQuantity(stock.getReservedQuantity());
-        summary.setAvailableQuantity(stock.getQuantity().subtract(stock.getReservedQuantity()));
+        summary.setAvailableQuantity(issuableQuantity);
         summary.setAvgRate(stock.getAvgRate());
-        summary.setTotalValue(stock.getQuantity().multiply(stock.getAvgRate()));
+        summary.setAverageRate(stock.getAvgRate());
+        summary.setTotalValue(issuableValue);
+        summary.setInvoiceConfirmedAverageRate(stock.getAvgRate());
+        summary.setInvoiceConfirmedStockValue(issuableValue);
+        summary.setPhysicalStockStatus(stock.getQuantity().signum() > 0 ? "IN_STOCK" : "OUT_OF_STOCK");
         return summary;
     }
 
@@ -305,6 +359,13 @@ public class StockService {
         ValidationService.validate(request.getItemId(), "Item ID");
         ValidationService.validate(request.getQuantity(), "Quantity");
         ValidationService.validate(request.getIncrease(), "Increase flag");
+
+        if (Boolean.TRUE.equals(request.getIncrease())) {
+            ValidationService.validate(request.getRate(), "Adjustment rate");
+            if (request.getRate().signum() <= 0) {
+                throw new IllegalArgumentException("Adjustment-in requires a positive cost valuation rate");
+            }
+        }
 
         if (request.getQuantity().compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Quantity must be greater than zero");

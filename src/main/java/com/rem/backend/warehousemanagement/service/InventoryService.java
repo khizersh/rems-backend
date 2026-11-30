@@ -47,19 +47,16 @@ public class InventoryService {
         Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
             .orElse(createNewStock(warehouseId, itemId, loggedInUser));
 
-        // Calculate new average rate using weighted average
-        BigDecimal currentValue = stock.getQuantity().multiply(stock.getAvgRate());
         BigDecimal addedValue = quantity.multiply(rate);
         BigDecimal newQuantity = stock.getQuantity().add(quantity);
 
-        BigDecimal newAvgRate = BigDecimal.ZERO;
-        if (newQuantity.compareTo(BigDecimal.ZERO) > 0) {
-            newAvgRate = currentValue.add(addedValue).divide(newQuantity, 4, RoundingMode.HALF_UP);
+        if (refType == StockRefType.DIRECT_EXPENSE_PURCHASE) {
+            stock.setInvoicedQuantity(stock.getInvoicedQuantity().add(quantity));
+            stock.setInvoicedValue(stock.getInvoicedValue().add(addedValue));
+            updateAverageRate(stock);
         }
 
-        // Update stock
         stock.setQuantity(newQuantity);
-        stock.setAvgRate(newAvgRate);
         stock.setUpdatedBy(loggedInUser);
         stock = stockRepository.save(stock);
 
@@ -77,6 +74,13 @@ public class InventoryService {
     @Transactional
     public void deductStock(Long warehouseId, Long itemId, BigDecimal quantity,
                            StockRefType refType, Long refId, String remarks, String loggedInUser) {
+        deductStock(warehouseId, itemId, quantity, refType, refId, remarks, loggedInUser, null);
+    }
+
+    @Transactional
+    public void deductStock(Long warehouseId, Long itemId, BigDecimal quantity,
+                           StockRefType refType, Long refId, String remarks, String loggedInUser,
+                           Long projectId) {
 
         validateDeductStockParams(warehouseId, itemId, quantity, refType, refId, loggedInUser);
 
@@ -85,23 +89,38 @@ public class InventoryService {
             .orElseThrow(() -> new IllegalArgumentException(
                 "No stock available for item " + itemId + " in warehouse " + warehouseId));
 
-        // Check sufficient quantity available
-        BigDecimal availableQty = stock.getQuantity().subtract(stock.getReservedQuantity());
+        boolean invoicedMovement = refType != StockRefType.GRN;
+        BigDecimal availableQty = invoicedMovement
+                ? stock.getInvoicedQuantity().subtract(stock.getReservedQuantity())
+                : stock.getQuantity().subtract(stock.getInvoicedQuantity());
         if (availableQty.compareTo(quantity) < 0) {
             throw new IllegalArgumentException(
-                String.format("Insufficient stock. Available: %s, Requested: %s", availableQty, quantity));
+                String.format("Insufficient %s stock. Available: %s, Requested: %s",
+                        invoicedMovement ? "invoiced" : "uninvoiced", availableQty, quantity));
         }
 
-        // Update stock quantity
         BigDecimal newQuantity = stock.getQuantity().subtract(quantity);
+        BigDecimal movementAmount = BigDecimal.ZERO;
+        BigDecimal movementRate = stock.getAvgRate();
+        if (invoicedMovement) {
+            BigDecimal invoicedQuantity = stock.getInvoicedQuantity();
+            if (invoicedQuantity.signum() <= 0 || stock.getInvoicedValue().signum() < 0) {
+                throw new IllegalArgumentException("Invoice-confirmed stock valuation is invalid");
+            }
+            movementRate = stock.getInvoicedValue().divide(invoicedQuantity, 4, RoundingMode.HALF_UP);
+            movementAmount = quantity.compareTo(invoicedQuantity) == 0
+                    ? stock.getInvoicedValue()
+                    : quantity.multiply(movementRate).setScale(4, RoundingMode.HALF_UP);
+            stock.setInvoicedQuantity(invoicedQuantity.subtract(quantity));
+            stock.setInvoicedValue(stock.getInvoicedValue().subtract(movementAmount).max(BigDecimal.ZERO));
+            updateAverageRate(stock);
+        }
         stock.setQuantity(newQuantity);
         stock.setUpdatedBy(loggedInUser);
         stock = stockRepository.save(stock);
 
-        // Create stock ledger entry
         createStockLedgerEntry(warehouseId, itemId, refType, refId, BigDecimal.ZERO, quantity,
-                              stock.getQuantity(), stock.getAvgRate(),
-                              quantity.multiply(stock.getAvgRate()), remarks, loggedInUser);
+                stock.getQuantity(), movementRate, movementAmount, remarks, loggedInUser, null, projectId);
 
         log.info("Stock deducted: Warehouse={}, Item={}, Qty={}, NewBalance={}",
                 warehouseId, itemId, quantity, stock.getQuantity());
@@ -118,19 +137,56 @@ public class InventoryService {
             throw new IllegalArgumentException("Source and destination warehouses cannot be the same");
         }
 
-        // Get source stock for rate calculation
-        Stock sourceStock = stockRepository.findForUpdate(fromWarehouseId, itemId)
-            .orElseThrow(() -> new IllegalArgumentException("No stock found in source warehouse"));
+        Stock sourceStock;
+        Stock destinationStock;
+        if (fromWarehouseId < toWarehouseId) {
+            sourceStock = stockRepository.findForUpdate(fromWarehouseId, itemId)
+                    .orElseThrow(() -> new IllegalArgumentException("No stock found in source warehouse"));
+            destinationStock = stockRepository.findForUpdate(toWarehouseId, itemId)
+                    .orElseGet(() -> createNewStock(toWarehouseId, itemId, loggedInUser));
+        } else {
+            destinationStock = stockRepository.findForUpdate(toWarehouseId, itemId)
+                    .orElseGet(() -> createNewStock(toWarehouseId, itemId, loggedInUser));
+            sourceStock = stockRepository.findForUpdate(fromWarehouseId, itemId)
+                    .orElseThrow(() -> new IllegalArgumentException("No stock found in source warehouse"));
+        }
 
-        BigDecimal transferRate = sourceStock.getAvgRate();
+        BigDecimal availableQty = sourceStock.getInvoicedQuantity().subtract(sourceStock.getReservedQuantity());
+        if (availableQty.compareTo(quantity) < 0) {
+            throw new IllegalArgumentException(String.format(
+                    "Only invoiced stock can be transferred. Requested quantity: %s, invoiced available quantity: %s, uninvoiced physical quantity: %s.",
+                    quantity, availableQty.max(BigDecimal.ZERO),
+                    sourceStock.getQuantity().subtract(sourceStock.getInvoicedQuantity()).max(BigDecimal.ZERO)));
+        }
 
-        // Deduct from source warehouse
-        deductStock(fromWarehouseId, itemId, quantity, StockRefType.TRANSFER, refId,
-                   "Transfer OUT to warehouse " + toWarehouseId + " - " + remarks, loggedInUser);
+        BigDecimal transferRate = sourceStock.getInvoicedValue()
+                .divide(sourceStock.getInvoicedQuantity(), 4, RoundingMode.HALF_UP);
+        BigDecimal transferValue = quantity.compareTo(sourceStock.getInvoicedQuantity()) == 0
+                ? sourceStock.getInvoicedValue()
+                : quantity.multiply(transferRate).setScale(4, RoundingMode.HALF_UP);
 
-        // Add to destination warehouse
-        addStock(toWarehouseId, itemId, quantity, transferRate, StockRefType.TRANSFER, refId,
-                "Transfer IN from warehouse " + fromWarehouseId + " - " + remarks, loggedInUser);
+        sourceStock.setQuantity(sourceStock.getQuantity().subtract(quantity));
+        sourceStock.setInvoicedQuantity(sourceStock.getInvoicedQuantity().subtract(quantity));
+        sourceStock.setInvoicedValue(sourceStock.getInvoicedValue().subtract(transferValue).max(BigDecimal.ZERO));
+        sourceStock.setUpdatedBy(loggedInUser);
+        updateAverageRate(sourceStock);
+        stockRepository.save(sourceStock);
+
+        destinationStock.setQuantity(destinationStock.getQuantity().add(quantity));
+        destinationStock.setInvoicedQuantity(destinationStock.getInvoicedQuantity().add(quantity));
+        destinationStock.setInvoicedValue(destinationStock.getInvoicedValue().add(transferValue));
+        destinationStock.setUpdatedBy(loggedInUser);
+        updateAverageRate(destinationStock);
+        stockRepository.save(destinationStock);
+
+        createStockLedgerEntry(fromWarehouseId, itemId, StockRefType.TRANSFER, refId,
+                BigDecimal.ZERO, quantity, sourceStock.getQuantity(), transferRate,
+                transferValue, "Transfer OUT to warehouse " + toWarehouseId + " - " + remarks,
+                loggedInUser, toWarehouseId, null);
+        createStockLedgerEntry(toWarehouseId, itemId, StockRefType.TRANSFER, refId,
+                quantity, BigDecimal.ZERO, destinationStock.getQuantity(), transferRate,
+                transferValue, "Transfer IN from warehouse " + fromWarehouseId + " - " + remarks,
+                loggedInUser, fromWarehouseId, null);
 
         log.info("Stock transferred: From={}, To={}, Item={}, Qty={}",
                 fromWarehouseId, toWarehouseId, itemId, quantity);
@@ -141,21 +197,23 @@ public class InventoryService {
      */
     @Transactional
     public void adjustStock(Long warehouseId, Long itemId, BigDecimal quantity,
-                           Boolean increase, String remarks, String loggedInUser) {
+                           Boolean increase, BigDecimal adjustmentRate, Long refId,
+                           String remarks, String loggedInUser) {
 
         validateAdjustStockParams(warehouseId, itemId, quantity, increase, loggedInUser);
 
         if (increase) {
-            // For stock increase, we need a rate - use existing rate or zero
-            Stock existingStock = stockRepository.findByWarehouseIdAndItemId(warehouseId, itemId)
-                .orElse(null);
-            BigDecimal rate = (existingStock != null) ? existingStock.getAvgRate() : BigDecimal.ZERO;
+            // Adjusted-in stock remains separate from vendor-invoiced GRN stock.
+            BigDecimal rate = adjustmentRate;
+            if (rate == null || rate.signum() <= 0) {
+                throw new IllegalArgumentException("Stock increase adjustment requires a positive valuation rate");
+            }
 
             addStock(warehouseId, itemId, quantity, rate, StockRefType.ADJUSTMENT,
-                    System.currentTimeMillis(), "Stock increase adjustment: " + remarks, loggedInUser);
+                    refId, "Stock increase adjustment: " + remarks, loggedInUser);
         } else {
             deductStock(warehouseId, itemId, quantity, StockRefType.ADJUSTMENT,
-                       System.currentTimeMillis(), "Stock decrease adjustment: " + remarks, loggedInUser);
+                       refId, "Stock decrease adjustment: " + remarks, loggedInUser);
         }
 
         log.info("Stock adjusted: Warehouse={}, Item={}, Qty={}, Increase={}",
@@ -170,7 +228,7 @@ public class InventoryService {
         Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
             .orElseThrow(() -> new IllegalArgumentException("Stock not found"));
 
-        BigDecimal availableQty = stock.getQuantity().subtract(stock.getReservedQuantity());
+        BigDecimal availableQty = stock.getInvoicedQuantity().subtract(stock.getReservedQuantity());
         if (availableQty.compareTo(quantity) < 0) {
             throw new IllegalArgumentException("Insufficient stock available for reservation");
         }
@@ -210,18 +268,95 @@ public class InventoryService {
         stock.setQuantity(BigDecimal.ZERO);
         stock.setReservedQuantity(BigDecimal.ZERO);
         stock.setAvgRate(BigDecimal.ZERO);
+        stock.setInvoicedQuantity(BigDecimal.ZERO);
+        stock.setInvoicedValue(BigDecimal.ZERO);
         stock.setCreatedBy(loggedInUser);
         stock.setUpdatedBy(loggedInUser);
         return stock;
     }
 
+    @Transactional
+    public void confirmInvoicedStock(Long warehouseId, Long itemId, BigDecimal quantity, BigDecimal rate,
+                                     Long invoiceId, String loggedInUser) {
+        if (quantity == null || quantity.signum() <= 0 || rate == null || rate.signum() < 0) {
+            throw new IllegalArgumentException("Invoice-confirmed quantity and rate must be valid");
+        }
+        Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
+                .orElseThrow(() -> new IllegalArgumentException("GRN warehouse stock not found"));
+        BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(stock.getInvoicedQuantity());
+        if (quantity.compareTo(uninvoicedQuantity) > 0) {
+            throw new IllegalArgumentException("Invoice quantity exceeds uninvoiced warehouse stock");
+        }
+        BigDecimal invoiceValue = quantity.multiply(rate).setScale(4, RoundingMode.HALF_UP);
+        stock.setInvoicedQuantity(stock.getInvoicedQuantity().add(quantity));
+        stock.setInvoicedValue(stock.getInvoicedValue().add(invoiceValue));
+        stock.setUpdatedBy(loggedInUser);
+        updateAverageRate(stock);
+        stockRepository.save(stock);
+        createStockLedgerEntry(warehouseId, itemId, StockRefType.VENDOR_INVOICE_CONFIRMATION,
+                invoiceId, BigDecimal.ZERO, BigDecimal.ZERO, stock.getQuantity(), rate, invoiceValue,
+                "Vendor invoice confirmed stock value", loggedInUser);
+    }
+
+    @Transactional
+    public void reverseInvoicedStock(Long warehouseId, Long itemId, BigDecimal quantity, BigDecimal rate,
+                                     Long invoiceId, String loggedInUser) {
+        Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
+                .orElseThrow(() -> new IllegalArgumentException("GRN warehouse stock not found"));
+        BigDecimal value = quantity.multiply(rate).setScale(4, RoundingMode.HALF_UP);
+        if (stock.getInvoicedQuantity().compareTo(quantity) < 0
+                || stock.getInvoicedValue().compareTo(value) < 0) {
+            throw new IllegalArgumentException("Vendor invoice stock value can no longer be reversed");
+        }
+        stock.setInvoicedQuantity(stock.getInvoicedQuantity().subtract(quantity));
+        stock.setInvoicedValue(stock.getInvoicedValue().subtract(value));
+        stock.setUpdatedBy(loggedInUser);
+        updateAverageRate(stock);
+        stockRepository.save(stock);
+        createStockLedgerEntry(warehouseId, itemId, StockRefType.VENDOR_INVOICE_CONFIRMATION,
+                invoiceId, BigDecimal.ZERO, BigDecimal.ZERO, stock.getQuantity(), rate, value.negate(),
+                "Vendor invoice stock confirmation reversed", loggedInUser);
+    }
+
+    public BigDecimal getMovementValue(Stock stock, BigDecimal quantity) {
+        if (stock.getInvoicedQuantity().signum() <= 0) {
+            throw new IllegalArgumentException("No invoice-confirmed stock is available");
+        }
+        return quantity.compareTo(stock.getInvoicedQuantity()) == 0
+                ? stock.getInvoicedValue()
+                : quantity.multiply(stock.getInvoicedValue()
+                        .divide(stock.getInvoicedQuantity(), 4, RoundingMode.HALF_UP))
+                        .setScale(4, RoundingMode.HALF_UP);
+    }
+
+    private void updateAverageRate(Stock stock) {
+        if (stock.getInvoicedQuantity().signum() == 0) {
+            stock.setAvgRate(BigDecimal.ZERO);
+        } else {
+            stock.setAvgRate(stock.getInvoicedValue()
+                    .divide(stock.getInvoicedQuantity(), 4, RoundingMode.HALF_UP));
+        }
+    }
+
     private void createStockLedgerEntry(Long warehouseId, Long itemId, StockRefType refType, Long refId,
                                        BigDecimal qtyIn, BigDecimal qtyOut, BigDecimal balanceAfter,
                                        BigDecimal rate, BigDecimal amount, String remarks, String loggedInUser) {
+        createStockLedgerEntry(warehouseId, itemId, refType, refId, qtyIn, qtyOut, balanceAfter,
+                rate, amount, remarks, loggedInUser, null, null);
+    }
+
+    private void createStockLedgerEntry(Long warehouseId, Long itemId, StockRefType refType, Long refId,
+                                       BigDecimal qtyIn, BigDecimal qtyOut, BigDecimal balanceAfter,
+                                       BigDecimal rate, BigDecimal amount, String remarks, String loggedInUser,
+                                       Long destinationWarehouseId, Long projectId) {
 
         StockLedger ledger = new StockLedger();
         ledger.setWarehouseId(warehouseId);
+        warehouseRepository.findById(warehouseId)
+                .ifPresent(warehouse -> ledger.setOrganizationId(warehouse.getOrganizationId()));
+        ledger.setDestinationWarehouseId(destinationWarehouseId);
         ledger.setItemId(itemId);
+        ledger.setProjectId(projectId);
         ledger.setRefType(refType);
         ledger.setRefId(refId);
         ledger.setTxnDate(LocalDateTime.now());

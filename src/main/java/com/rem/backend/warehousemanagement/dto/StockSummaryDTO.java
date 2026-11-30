@@ -12,8 +12,16 @@ public class StockSummaryDTO {
     private Long itemId;
     private String itemName;
     private BigDecimal quantity;
+    private BigDecimal physicalQuantity;
+    private BigDecimal invoicedQuantity;
+    private BigDecimal uninvoicedQuantity;
+    private BigDecimal issuableQuantity;
     private BigDecimal reservedQuantity;
     private BigDecimal availableQuantity;
     private BigDecimal avgRate;
+    private BigDecimal averageRate;
     private BigDecimal totalValue;
+    private BigDecimal invoiceConfirmedAverageRate;
+    private BigDecimal invoiceConfirmedStockValue;
+    private String physicalStockStatus;
 }

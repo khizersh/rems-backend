@@ -1,5 +1,6 @@
 package com.rem.backend.purchasemanagement.entity.grn;
 
+import com.rem.backend.purchasemanagement.enums.GrnInvoiceStatus;
 import jakarta.persistence.*;
 import lombok.Data;
 
@@ -23,6 +24,13 @@ public class GrnItems {
     private Double quantityReceived;
 
     private Double quantityInvoiced;
+
+    @Column(nullable = false)
+    private Double quantityReturned = 0.0;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    private GrnInvoiceStatus invoiceStatus = GrnInvoiceStatus.NOT_INVOICED;
 
     @Column(nullable = false)
     private String createdBy;

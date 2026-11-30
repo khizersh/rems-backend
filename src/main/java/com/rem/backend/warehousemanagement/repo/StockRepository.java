@@ -33,10 +33,10 @@ public interface StockRepository extends JpaRepository<Stock, Long> {
 
     Page<Stock> findByItemId(Long itemId, Pageable pageable);
 
-    @Query("SELECT s FROM Stock s WHERE s.warehouseId = :warehouseId AND s.quantity > 0")
+    @Query("SELECT s FROM Stock s WHERE s.warehouseId = :warehouseId AND s.invoicedQuantity > s.reservedQuantity")
     List<Stock> findAvailableStockByWarehouse(@Param("warehouseId") Long warehouseId);
 
-    @Query("SELECT s FROM Stock s WHERE s.itemId = :itemId AND s.quantity > 0")
+    @Query("SELECT s FROM Stock s WHERE s.itemId = :itemId AND s.invoicedQuantity > s.reservedQuantity")
     List<Stock> findAvailableStockByItem(@Param("itemId") Long itemId);
 
     @Query("SELECT COALESCE(SUM(s.quantity), 0) FROM Stock s WHERE s.itemId = :itemId")
