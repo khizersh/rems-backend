@@ -20,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -192,7 +193,7 @@ public class StockService {
                 .findForUpdate(request.getWarehouseId(), request.getItemId())
                 .orElse(null);
             BigDecimal amount = Boolean.TRUE.equals(request.getIncrease())
-                    ? request.getQuantity().multiply(request.getRate())
+                    ? request.getQuantity().multiply(request.getRate()).setScale(4, RoundingMode.HALF_UP)
                     : existingStock != null
                         ? inventoryService.getMovementValue(existingStock, request.getQuantity())
                         : BigDecimal.ZERO;
@@ -220,7 +221,9 @@ public class StockService {
                 loggedInUser
             );
 
-            return ResponseMapper.buildResponse(Responses.SUCCESS, "Stock adjusted successfully");
+            return ResponseMapper.buildResponse(Responses.SUCCESS, amount.signum() == 0
+                    ? "Stock adjusted successfully. No journal entry was required for the zero-value adjustment."
+                    : "Stock adjusted successfully");
 
         } catch (IllegalArgumentException e) {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();

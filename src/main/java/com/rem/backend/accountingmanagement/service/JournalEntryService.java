@@ -4188,7 +4188,14 @@ public class JournalEntryService {
     ) {
         try {
 
-            if (amount <= 0) return;
+            if (!Double.isFinite(amount) || amount < 0) {
+                throw new IllegalArgumentException("Stock adjustment amount must be finite and non-negative");
+            }
+            if (amount == 0) {
+                log.info("No accounting journal required for zero-value stock adjustment: warehouse={}, item={}, reference={}",
+                        warehouseId, itemId, refId);
+                return;
+            }
 
             double totalDebit = 0;
             double totalCredit = 0;

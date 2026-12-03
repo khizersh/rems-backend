@@ -237,6 +237,8 @@ public class InventoryService {
         stock.setUpdatedBy(loggedInUser);
         stockRepository.save(stock);
 
+        createReservationLedgerEntry(stock, quantity, StockRefType.RESERVATION, loggedInUser);
+
         log.info("Stock reserved: Warehouse={}, Item={}, Qty={}", warehouseId, itemId, quantity);
     }
 
@@ -255,6 +257,8 @@ public class InventoryService {
         stock.setReservedQuantity(stock.getReservedQuantity().subtract(quantity));
         stock.setUpdatedBy(loggedInUser);
         stockRepository.save(stock);
+
+        createReservationLedgerEntry(stock, quantity.negate(), StockRefType.RESERVATION_RELEASE, loggedInUser);
 
         log.info("Reserved stock released: Warehouse={}, Item={}, Qty={}", warehouseId, itemId, quantity);
     }
@@ -336,6 +340,28 @@ public class InventoryService {
             stock.setAvgRate(stock.getInvoicedValue()
                     .divide(stock.getInvoicedQuantity(), 4, RoundingMode.HALF_UP));
         }
+    }
+
+    private void createReservationLedgerEntry(Stock stock, BigDecimal reservationChange,
+                                              StockRefType type, String loggedInUser) {
+        StockLedger ledger = new StockLedger();
+        ledger.setWarehouseId(stock.getWarehouseId());
+        ledger.setOrganizationId(warehouseRepository.findById(stock.getWarehouseId())
+                .orElseThrow(() -> new IllegalArgumentException("Warehouse not found")).getOrganizationId());
+        ledger.setItemId(stock.getItemId());
+        ledger.setRefType(type);
+        ledger.setRefId(System.currentTimeMillis());
+        ledger.setTxnDate(LocalDateTime.now());
+        ledger.setQtyIn(BigDecimal.ZERO);
+        ledger.setQtyOut(BigDecimal.ZERO);
+        ledger.setBalanceAfter(stock.getQuantity());
+        ledger.setReservationChange(reservationChange);
+        ledger.setRate(BigDecimal.ZERO);
+        ledger.setAmount(BigDecimal.ZERO);
+        ledger.setRemarks("Reserved quantity after transaction: " + stock.getReservedQuantity());
+        ledger.setCreatedBy(loggedInUser);
+        ledger.setUpdatedBy(loggedInUser);
+        stockLedgerRepository.save(ledger);
     }
 
     private void createStockLedgerEntry(Long warehouseId, Long itemId, StockRefType refType, Long refId,

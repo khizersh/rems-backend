@@ -57,6 +57,9 @@ public class StockLedger {
     @Column(nullable = false, precision = 15, scale = 4)
     private BigDecimal balanceAfter = BigDecimal.ZERO;
 
+    @Column(nullable = false, precision = 15, scale = 4)
+    private BigDecimal reservationChange = BigDecimal.ZERO;
+
     @Column(nullable = true, precision = 15, scale = 4)
     private BigDecimal rate = BigDecimal.ZERO;
 
