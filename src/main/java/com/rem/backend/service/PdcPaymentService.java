@@ -130,9 +130,9 @@ public class PdcPaymentService {
             vendorPayment.setBalanceAmount(vendorAccount.getTotalCreditAmount());
             vendorPayment.setMaterialAmount(0);
             vendorPayment.setTransactionType(TransactionType.CREDIT);
-            vendorPayment.setVendorPaymentType(VendorPaymentType.PDC_CREATION);
+            vendorPayment.setVendorPaymentType(VendorPaymentType.DIRECT_PURCHASE);
             vendorPayment.setPaymentMethodType(PaymentType.CHEQUE);
-            vendorPayment.setComments("PDC Created - Cheque #" + pdcRecord.getChequeNumber() + " | " + pdcRecord.getTitle());
+            vendorPayment.setComments(pdcRecord.getComments() + " - #" + pdcRecord.getChequeNumber());
             vendorPayment.setPaymentDocNo(pdcRecord.getChequeNumber());
             vendorPayment.setPaymentDocDate(pdcRecord.getChequeDate() != null ? pdcRecord.getChequeDate().atStartOfDay() : null);
             vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
@@ -277,7 +277,7 @@ public class PdcPaymentService {
                 vendorPayment.setBalanceAmount(Math.max(updatedCreditBalance, 0));
                 vendorPayment.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
                 vendorPayment.setTransactionType(TransactionType.DEBIT);
-                vendorPayment.setVendorPaymentType(VendorPaymentType.PDC_CLEARANCE);
+                vendorPayment.setVendorPaymentType(VendorPaymentType.DUE_CLEARANCE);
                 vendorPayment.setVendorAccountId(pdcRecord.getVendorAccountId());
                 vendorPayment.setExpenseId(expense.getId());
                 vendorPayment.setComments("PDC Cleared - Cheque #" + pdcRecord.getChequeNumber());

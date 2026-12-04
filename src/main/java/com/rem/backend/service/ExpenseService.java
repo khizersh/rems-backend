@@ -590,6 +590,7 @@ public class ExpenseService {
                 vendorPayment.setVendorAccountId(expense.getVendorAccountId());
                 vendorPayment.setVendorAccountId(expense.getVendorAccountId());
                 vendorPayment.setExpenseId(expense.getId());
+                vendorPayment.setComments(expense.getComments());
                 vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
             }
 

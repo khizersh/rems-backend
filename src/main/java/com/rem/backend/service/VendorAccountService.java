@@ -439,7 +439,7 @@ public class VendorAccountService {
             vendorAccounts.forEach(payment -> {
                         if (payment.getOrganizationAccountId() != null) {
                             Optional<OrganizationAccount> organizationAccountOptional = organizationAccoutRepo.findById(payment.getOrganizationAccountId());
-                            payment.setOrganizationAccount(organizationAccountOptional.get().getName());
+                            organizationAccountOptional.ifPresent(organizationAccount -> payment.setOrganizationAccount(organizationAccount.getName()));
                         }
                         payment.setVendorAccount(accountOptional.get().getName());
                     }
