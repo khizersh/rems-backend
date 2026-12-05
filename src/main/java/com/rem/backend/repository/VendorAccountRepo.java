@@ -44,6 +44,6 @@ public interface VendorAccountRepo extends JpaRepository<VendorAccount , Long> {
     List<Map<String , Object>> findAllByOrgId(long organizationId);
 
 
-    @Query(value =  " SELECT sum(va.total_credit_amount) FROM vendor_account va WHERE organization_id = :organizationId ;" , nativeQuery = true)
+    @Query(value =  " SELECT COALESCE(sum(va.total_credit_amount), 0) FROM vendor_account va WHERE organization_id = :organizationId ;" , nativeQuery = true)
     double findTotalPayableByOrgId(long organizationId);
 }
