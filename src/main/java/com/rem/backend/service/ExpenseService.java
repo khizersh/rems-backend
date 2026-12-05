@@ -12,6 +12,8 @@ import com.rem.backend.accountmanagement.entity.OrganizationAccount;
 import com.rem.backend.accountmanagement.entity.OrganizationAccountDetail;
 import com.rem.backend.entity.pdc.PdcRecord;
 import com.rem.backend.entity.project.Project;
+import com.rem.backend.entity.project.Floor;
+import com.rem.backend.entity.project.Unit;
 import com.rem.backend.entity.vendor.VendorAccount;
 import com.rem.backend.entity.vendor.VendorPayment;
 import com.rem.backend.enums.PaymentStatus;
@@ -23,6 +25,8 @@ import com.rem.backend.utility.ResponseMapper;
 import com.rem.backend.utility.Responses;
 import com.rem.backend.utility.Utility;
 import com.rem.backend.utility.ValidationService;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.transaction.Transactional;
 import lombok.AllArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -56,6 +60,8 @@ public class ExpenseService {
     private final AccountGroupRepository accountGroupRepository;
     private final ChartOfAccountRepository coaRepo;
     private final PdcPaymentService pdcPaymentService;
+    private final PdcRecordRepo pdcRecordRepo;
+    private final EntityManager entityManager;
 
     public Map<String, Object> getExpenseList(ExpenseFetchRequestDTO requestDTO, Pageable pageable) {
 
@@ -395,6 +401,113 @@ public class ExpenseService {
     }
 
 
+    private static boolean sameAmount(double a, double b) {
+        return Double.isFinite(a) && Double.isFinite(b)
+                && Math.abs(a - b) <= Math.max(0.0000001, 4 * Math.ulp(Math.max(Math.abs(a), Math.abs(b))));
+    }
+
+    private void validateExpenseAmounts(Expense expense) {
+        double paid = expense.getAmountPaid();
+        double credit = expense.getCreditAmount();
+        double total = expense.getTotalAmount();
+        if (!Double.isFinite(paid) || !Double.isFinite(credit) || !Double.isFinite(total)
+                || paid < 0 || credit < 0 || total <= 0 || !sameAmount(paid + credit, total)
+                || (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.MISCELLANEOUS && credit > 0)) {
+            throw new IllegalArgumentException("Total must be positive and equal paid plus credit; amounts cannot be negative");
+        }
+    }
+
+    private void validateExpenseReferences(Expense expense) {
+        if (expense.getExpenseType() != com.rem.backend.enums.ExpenseType.CONSTRUCTION
+                && expense.getExpenseType() != com.rem.backend.enums.ExpenseType.MISCELLANEOUS)
+            throw new IllegalArgumentException("Invalid expense type");
+        OrganizationAccount account = organizationAccountRepo.findById(expense.getOrganizationAccountId())
+                .orElseThrow(() -> new IllegalArgumentException("Invalid Organization Account"));
+        if (account.getOrganizationId() != expense.getOrganizationId())
+            throw new IllegalArgumentException("Organization account belongs to another organization");
+        if (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION) {
+            ValidationService.validate(expense.getProjectId(), "Project");
+            ValidationService.validate(expense.getVendorAccountId(), "Vendor");
+            Project project = null;
+            if (expense.getProjectId() > 0) {
+                project = projectRepo.findById(expense.getProjectId())
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid Project"));
+                if (project.getOrganizationId() != expense.getOrganizationId())
+                    throw new IllegalArgumentException("Project belongs to another organization");
+            }
+            if (expense.getUnitId() != null && expense.getUnitId() > 0) {
+                Unit unit = entityManager.find(Unit.class, expense.getUnitId());
+                Floor floor = unit == null ? null : entityManager.find(Floor.class, unit.getFloorId());
+                if (project == null || floor == null || floor.getProjectId() != project.getProjectId())
+                    throw new IllegalArgumentException("Unit does not belong to the project");
+            }
+            VendorAccount vendor = vendorAccountRepo.findByIdForUpdate(expense.getVendorAccountId())
+                    .orElseThrow(() -> new IllegalArgumentException("Invalid Vendor"));
+            if (vendor.getOrganizationId() != expense.getOrganizationId())
+                throw new IllegalArgumentException("Vendor belongs to another organization");
+        }
+    }
+
+    private VendorPayment ensureEditableExpense(Expense expense) {
+        if (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.HISTORICAL)
+            throw new IllegalArgumentException("Historical expense cannot be edited or deleted");
+        if (expense.getPdcStatus() != null || pdcRecordRepo.findByExpenseId(expense.getId()).isPresent())
+            throw new IllegalArgumentException("PDC expense cannot be edited or deleted");
+        List<ExpenseDetail> details = expenseDetailRepo.findByExpenseIdOrderByCreatedDateDesc(expense.getId());
+        if (details.size() != 1 || !sameAmount(details.get(0).getAmountPaid(), expense.getAmountPaid()))
+            throw new IllegalArgumentException("Settled or inconsistent expense cannot be edited or deleted");
+        OrganizationAccountDetail orgDetail = organizationAccountDetailRepo.findByExpenseId(expense.getId())
+                .orElseThrow(() -> new IllegalArgumentException("Expense account history is missing"));
+        if (orgDetail.getOrganizationAcctId() != expense.getOrganizationAccountId()
+                || !sameAmount(orgDetail.getAmount(), expense.getAmountPaid()))
+            throw new IllegalArgumentException("Expense account history is inconsistent");
+        if (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION) {
+            VendorAccount vendor = vendorAccountRepo.findByIdForUpdate(expense.getVendorAccountId())
+                    .orElseThrow(() -> new IllegalArgumentException("Invalid Vendor"));
+            if (vendor.getOrganizationId() != expense.getOrganizationId())
+                throw new IllegalArgumentException("Vendor belongs to another organization");
+            if (Objects.equals(vendor.getHistoryExpenseId(), expense.getId()))
+                throw new IllegalArgumentException("Historical expense cannot be edited or deleted");
+            List<VendorPayment> linked = vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(vendor.getId())
+                    .stream().filter(payment -> payment.getExpenseId() == expense.getId()).collect(Collectors.toList());
+            if (linked.size() != 1)
+                throw new IllegalArgumentException("Expense vendor history is missing or ambiguous");
+            VendorPayment payment = linked.get(0);
+            if (payment.getVendorPaymentType() == VendorPaymentType.DUE_CLEARANCE
+                    || payment.getVendorPaymentType() == VendorPaymentType.PDC_CLEARANCE)
+                throw new IllegalArgumentException("PDC-cleared expense (full clearance via DUE_CLEARANCE or partial via PDC_CLEARANCE) cannot be edited or deleted via generic expense update/delete");
+            if ((payment.getVendorPaymentType() != null && payment.getVendorPaymentType() != VendorPaymentType.DIRECT_PURCHASE)
+                    || !sameAmount(payment.getAmountPaid(), expense.getAmountPaid())
+                    || !sameAmount(payment.getCreditAmount(), expense.getCreditAmount()))
+                throw new IllegalArgumentException("Settled or PDC expense cannot be edited or deleted");
+            if (vendor.getTotalCreditAmount() + 0.0000001 < expense.getCreditAmount()
+                    || vendor.getTotalAmountPaid() + 0.0000001 < expense.getAmountPaid()
+                    || vendor.getTotalAmount() + 0.0000001 < expense.getTotalAmount())
+                throw new IllegalArgumentException("Vendor balances cannot safely reverse this expense");
+            return payment;
+        }
+        return null;
+    }
+
+    private TransactionType purchaseTransactionType(Expense expense) {
+        return expense.getCreditAmount() == 0 ? TransactionType.DEBIT
+                : expense.getAmountPaid() == 0 ? TransactionType.CREDIT : TransactionType.DEBIT_CREDIT;
+    }
+
+    private void shiftPurchaseBalances(long vendorId, long paymentId, double creditDelta, boolean includePayment) {
+        if (creditDelta == 0) return;
+        List<VendorPayment> payments = vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(vendorId);
+        for (VendorPayment payment : payments) {
+            if (payment.getId() > paymentId || (includePayment && payment.getId() == paymentId)) {
+                double balance = payment.getBalanceAmount() + creditDelta;
+                if (!Double.isFinite(balance) || (creditDelta < 0 && balance < -0.0000001))
+                    throw new IllegalArgumentException("Vendor history cannot safely reverse this purchase");
+                payment.setBalanceAmount(balance);
+                vendorAccountDetailRepo.save(payment);
+            }
+        }
+    }
+
     @Transactional
     public Map<String, Object> addExpense(Expense expense, String loggedInUser) {
 
@@ -406,6 +519,8 @@ public class ExpenseService {
             ValidationService.validate(expense.getOrganizationId(), "organization id");
             ValidationService.validate(expense.getPaymentType(), "payment type");
             ValidationService.validate(expense.getOrganizationAccountId(), "organization account id");
+            if (expense.getId() != 0 || expense.getPdcStatus() != null)
+                throw new IllegalArgumentException("Invalid new expense");
 
 
             // ── PDC MODE: determine if this is a Post-Dated Cheque ──────────
@@ -415,6 +530,9 @@ public class ExpenseService {
             boolean isPdc = expense.getPaymentType() != null && expense.getPaymentType().equals(PaymentType.CHEQUE);
 
             if (isPdc) {
+                if (!Double.isFinite(expense.getTotalAmount()) || expense.getTotalAmount() <= 0)
+                    throw new IllegalArgumentException("PDC total amount must be greater than zero");
+                validateExpenseReferences(expense);
                 // DELEGATE TO PDC SERVICE - DO NOT CREATE EXPENSE
                 // PDC validations
                 if (expense.getChequeNumber() == null || expense.getChequeNumber().isBlank())
@@ -455,6 +573,15 @@ public class ExpenseService {
 
             // ── CASH / CREDIT: existing flow ────────────────────────────
 
+            validateExpenseAmounts(expense);
+            validateExpenseReferences(expense);
+            if (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION) {
+                ValidationService.validate(expense.getExpenseTypeId(), "expense type");
+                ExpenseType type = expenseTypeRepo.findById(expense.getExpenseTypeId())
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid Expense Type"));
+                if (type.getOrganizationId() != expense.getOrganizationId())
+                    throw new IllegalArgumentException("Expense type belongs to another organization");
+            }
             OrganizationAccountDetail organizationAccountDetail = new OrganizationAccountDetail();
 
             Optional<OrganizationAccount> organizationAccountOptional = organizationAccountRepo.findById(expense.getOrganizationAccountId());
@@ -476,7 +603,7 @@ public class ExpenseService {
                 ValidationService.validate(expense.getVendorAccountId(), "Vendor");
                 ValidationService.validate(expense.getOrganizationAccountId(), "Organization Account");
 
-                Optional<VendorAccount> accountOptional = vendorAccountRepo.findById(expense.getVendorAccountId());
+                Optional<VendorAccount> accountOptional = vendorAccountRepo.findByIdForUpdate(expense.getVendorAccountId());
                 if (!accountOptional.isPresent())
                     throw new IllegalArgumentException("Invalid Vendor");
 
@@ -536,7 +663,7 @@ public class ExpenseService {
 
             expense.setUpdatedBy(loggedInUser);
             expense.setCreatedBy(loggedInUser);
-            expense.setPaymentStatus(getPaymentStatus(expense));
+            expense.setPaymentStatus(expense.getCreditAmount() == 0 ? PaymentStatus.PAID : getPaymentStatus(expense));
             expense = expenseRepo.save(expense);
 
 
@@ -591,6 +718,9 @@ public class ExpenseService {
                 vendorPayment.setVendorAccountId(expense.getVendorAccountId());
                 vendorPayment.setExpenseId(expense.getId());
                 vendorPayment.setComments(expense.getComments());
+                vendorPayment.setPaymentMethodType(expense.getPaymentType());
+                vendorPayment.setPaymentDocNo(expenseDetail.getPaymentDocNo());
+                vendorPayment.setPaymentDocDate(expenseDetail.getPaymentDocDate());
                 vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
             }
 
@@ -609,6 +739,7 @@ public class ExpenseService {
 
     }
 
+    @Transactional
     public Map<String, Object> updateExpense(Expense newExpense, String loggedInUser) {
 
         try {
@@ -622,32 +753,72 @@ public class ExpenseService {
 
             boolean isExpenseTypeChanges = false;
 
-            Optional<Expense> expenseOptional = expenseRepo.findById(newExpense.getId());
-            if (expenseOptional.isEmpty())
+            Expense oldExpense = entityManager.find(Expense.class, newExpense.getId(), LockModeType.PESSIMISTIC_WRITE);
+            if (oldExpense == null)
                 throw new IllegalArgumentException("Invalid Expense!");
-
-            Expense oldExpense = expenseOptional.get();
-
-            if (oldExpense.getExpenseType().equals(com.rem.backend.enums.ExpenseType.HISTORICAL))
-                throw new IllegalArgumentException("Historical expense cannot be edited!");
-
+            if (!Objects.equals(oldExpense.getOrganizationId(), newExpense.getOrganizationId()))
+                throw new IllegalArgumentException("Expense organization cannot be changed");
+            validateExpenseAmounts(newExpense);
+            TreeSet<Long> vendorIds = new TreeSet<>();
+            if (oldExpense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION
+                    && oldExpense.getVendorAccountId() != null)
+                vendorIds.add(oldExpense.getVendorAccountId());
+            if (newExpense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION
+                    && newExpense.getVendorAccountId() != null)
+                vendorIds.add(newExpense.getVendorAccountId());
+            for (Long vendorId : vendorIds)
+                vendorAccountRepo.findByIdForUpdate(vendorId)
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid Vendor"));
+            VendorPayment originalPurchase = ensureEditableExpense(oldExpense);
+            validateExpenseReferences(oldExpense);
+            validateExpenseReferences(newExpense);
+            newExpense.setOrgAccountTitle(organizationAccountRepo.findById(newExpense.getOrganizationAccountId()).get().getName());
+            if (newExpense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION) {
+                ValidationService.validate(newExpense.getExpenseTypeId(), "expense type");
+                ExpenseType type = expenseTypeRepo.findById(newExpense.getExpenseTypeId())
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid Expense Type"));
+                if (type.getOrganizationId() != newExpense.getOrganizationId())
+                    throw new IllegalArgumentException("Expense type belongs to another organization");
+                newExpense.setExpenseTitle(type.getName());
+                newExpense.setVendorName(vendorAccountRepo.findByIdForUpdate(newExpense.getVendorAccountId()).get().getName());
+                if (newExpense.getProjectId() > 0) {
+                    newExpense.setProjectName(projectRepo.findById(newExpense.getProjectId()).orElseThrow(
+                            () -> new IllegalArgumentException("Invalid Project")).getName());
+                } else {
+                    newExpense.setProjectName("");
+                }
+                if (oldExpense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION)
+                    newExpense.setExpenseCOAId(oldExpense.getExpenseCOAId());
+                else
+                    newExpense.setExpenseCOAId(journalEntryService.getConstructionInventoryControlAccount(newExpense.getOrganizationId()).getId());
+            }
+            if (newExpense.getPaymentType() == null) {
+                ExpenseDetail original = expenseDetailRepo.findByExpenseIdOrderByCreatedDateDesc(oldExpense.getId()).get(0);
+                newExpense.setPaymentType(original.getPaymentType());
+                newExpense.setPaymentDocNo(original.getPaymentDocNo());
+                newExpense.setPaymentDocDate(original.getPaymentDocDate());
+            }
+            newExpense.setCreatedBy(oldExpense.getCreatedBy());
+            newExpense.setCreatedDate(oldExpense.getCreatedDate());
+            newExpense.setUpdatedBy(loggedInUser);
+            newExpense.setPdcStatus(oldExpense.getPdcStatus());
+            newExpense.setChequeNumber(oldExpense.getChequeNumber());
+            newExpense.setChequeDate(oldExpense.getChequeDate());
+            newExpense.setBankName(oldExpense.getBankName());
 
             if (!newExpense.getExpenseType().equals(oldExpense.getExpenseType())) {
                 isExpenseTypeChanges = true;
                 if (newExpense.getExpenseType().equals(com.rem.backend.enums.ExpenseType.MISCELLANEOUS)) {
 
-                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findById(oldExpense.getVendorAccountId());
+                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findByIdForUpdate(oldExpense.getVendorAccountId());
                     if (vendorAccountOptional.isEmpty())
                         throw new IllegalArgumentException("Invalid Vendor Account!");
 
-                    Optional<VendorPayment> vendorPaymentOptional = vendorAccountDetailRepo.findByExpenseId(oldExpense.getId());
-                    if (vendorPaymentOptional.isEmpty())
-                        throw new IllegalArgumentException("Invalid Vendor Account Detail!");
-
                     VendorAccount vendorAccount = vendorAccountOptional.get();
-                    VendorPayment vendorPayment = vendorPaymentOptional.get();
+                    VendorPayment vendorPayment = originalPurchase;
 
-                    vendorAccount.setTotalAmount(vendorAccount.getTotalAmount() - (vendorPayment.getAmountPaid() + vendorPayment.getCreditAmount()));
+                    shiftPurchaseBalances(vendorAccount.getId(), vendorPayment.getId(), -vendorPayment.getCreditAmount(), false);
+                    vendorAccount.setTotalAmount(vendorAccount.getTotalAmount() - oldExpense.getTotalAmount());
                     vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() - vendorPayment.getAmountPaid());
                     vendorAccount.setTotalCreditAmount(vendorAccount.getTotalCreditAmount() - vendorPayment.getCreditAmount());
                     vendorAccount.setUpdatedBy(loggedInUser);
@@ -657,6 +828,7 @@ public class ExpenseService {
 
                     newExpense.setProjectId(0l);
                     newExpense.setProjectName("");
+                    newExpense.setUnitId(null);
                     newExpense.setVendorAccountId(0l);
                     newExpense.setVendorName("");
                     newExpense.setExpenseTitle("Miscellaneous Expense");
@@ -670,9 +842,9 @@ public class ExpenseService {
 
                     oldProject.setTotalAmount(oldProject.getTotalAmount() - oldExpense.getTotalAmount());
                     oldProject.setConstructionAmount(oldProject.getConstructionAmount() - oldExpense.getTotalAmount());
+                    oldProject.setUpdatedBy(loggedInUser);
 
 
-                    expenseRepo.save(newExpense);
                     projectRepo.save(oldProject);
 
 
@@ -683,7 +855,7 @@ public class ExpenseService {
                         throw new IllegalArgumentException("Invalid Project!");
 
 
-                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findById(newExpense.getVendorAccountId());
+                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findByIdForUpdate(newExpense.getVendorAccountId());
                     if (vendorAccountOptional.isEmpty())
                         throw new IllegalArgumentException("Invalid Vendor Account!");
 
@@ -706,6 +878,8 @@ public class ExpenseService {
                     vendorPayment.setAmountPaid(newExpense.getAmountPaid());
                     vendorPayment.setOrganizationAccountId(newExpense.getOrganizationAccountId());
                     vendorPayment.setCreditAmount(newExpense.getCreditAmount());
+                    vendorPayment.setBalanceAmount(vendorAccount.getTotalCreditAmount());
+                    vendorPayment.setVendorPaymentType(VendorPaymentType.DIRECT_PURCHASE);
                     vendorPayment.setProjectId(newExpense.getProjectId());
                     vendorPayment.setProjectId(newExpense.getProjectId());
                     if (newExpense.getCreditAmount() == 0) {
@@ -718,6 +892,10 @@ public class ExpenseService {
                     vendorPayment.setVendorAccountId(newExpense.getVendorAccountId());
                     vendorPayment.setVendorAccountId(newExpense.getVendorAccountId());
                     vendorPayment.setExpenseId(newExpense.getId());
+                    vendorPayment.setComments(newExpense.getComments());
+                    vendorPayment.setPaymentMethodType(newExpense.getPaymentType());
+                    vendorPayment.setPaymentDocNo(newExpense.getPaymentDocNo());
+                    vendorPayment.setPaymentDocDate(newExpense.getPaymentDocDate());
                     vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
 
 
@@ -753,7 +931,7 @@ public class ExpenseService {
                 ValidationService.validate(newExpense.getProjectId(), "Project");
                 ValidationService.validate(newExpense.getVendorAccountId(), "Vendor");
 
-                if (newExpense.getOrganizationAccountId() != oldExpense.getOrganizationAccountId()) {
+                if (!Objects.equals(newExpense.getOrganizationAccountId(), oldExpense.getOrganizationAccountId())) {
 
                     Optional<OrganizationAccount> organizationAccountOptional = organizationAccoutRepo.findById(oldExpense.getOrganizationAccountId());
                     if (organizationAccountOptional.isEmpty())
@@ -779,6 +957,8 @@ public class ExpenseService {
                     organizationAccountDetail.setComments(newExpense.getComments());
                     organizationAccountDetail.setAmount(newExpense.getAmountPaid());
                     organizationAccountDetail.setOrganizationAcctId(newExpense.getOrganizationAccountId());
+                    organizationAccountDetail.setProjectId(newExpense.getProjectId());
+                    organizationAccountDetail.setTransactionCategory(TransactionCategory.CUSTOMER_PAYMENT);
 
 //                    TODO :: ADD NEW ROWS IN ORG ACCOUNT DETAIL
 
@@ -802,11 +982,15 @@ public class ExpenseService {
                     OrganizationAccountDetail organizationAccountDetail = organizationAccountDetailOptional.get();
 
                     double latestAmountOrg = organizationAccount.getTotalAmount() + (oldExpense.getAmountPaid() - newExpense.getAmountPaid());
+                    if (latestAmountOrg < 0)
+                        throw new IllegalArgumentException("Not enough funds for this account");
                     organizationAccount.setTotalAmount(latestAmountOrg);
                     organizationAccount.setUpdatedBy(loggedInUser);
                     organizationAccoutRepo.save(organizationAccount);
 
                     organizationAccountDetail.setAmount(newExpense.getAmountPaid());
+                    organizationAccountDetail.setProjectId(newExpense.getProjectId());
+                    organizationAccountDetail.setComments(newExpense.getComments());
                     organizationAccountDetail.setUpdatedBy(loggedInUser);
                     organizationAccountDetailRepo.save(organizationAccountDetail);
                 }
@@ -819,23 +1003,19 @@ public class ExpenseService {
 
                     Project oldProject = projectOptional.get();
 
-                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findById(oldExpense.getVendorAccountId());
+                    Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findByIdForUpdate(oldExpense.getVendorAccountId());
                     if (vendorAccountOptional.isEmpty())
                         throw new IllegalArgumentException("Invalid Vendor Account!");
 
-                    Optional<VendorPayment> vendorPaymentOptional = vendorAccountDetailRepo.findByExpenseId(oldExpense.getId());
-                    if (vendorPaymentOptional.isEmpty())
-                        throw new IllegalArgumentException("Invalid Vendor Account Detail!");
-
-
                     VendorAccount vendorAccount = vendorAccountOptional.get();
-                    VendorPayment vendorPayment = vendorPaymentOptional.get();
+                    VendorPayment vendorPayment = originalPurchase;
 
-                    if (newExpense.getVendorAccountId() != oldExpense.getVendorAccountId()) {
+                    if (!Objects.equals(newExpense.getVendorAccountId(), oldExpense.getVendorAccountId())) {
 
+                        shiftPurchaseBalances(vendorAccount.getId(), vendorPayment.getId(), -vendorPayment.getCreditAmount(), false);
                         vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() - vendorPayment.getAmountPaid());
                         vendorAccount.setTotalCreditAmount(vendorAccount.getTotalCreditAmount() - vendorPayment.getCreditAmount());
-                        vendorAccount.setTotalAmount(vendorAccount.getTotalAmountPaid() + vendorAccount.getTotalCreditAmount());
+                        vendorAccount.setTotalAmount(vendorAccount.getTotalAmount() - oldExpense.getTotalAmount());
 
                         vendorAccountRepo.save(vendorAccount);
                         vendorAccountDetailRepo.delete(vendorPayment);
@@ -843,7 +1023,7 @@ public class ExpenseService {
 //                    TODO :: ADD NEW ROWS FOR VENDOR ACCOUNT AND DETAIL
 
 
-                        Optional<VendorAccount> accountOptional = vendorAccountRepo.findById(newExpense.getVendorAccountId());
+                        Optional<VendorAccount> accountOptional = vendorAccountRepo.findByIdForUpdate(newExpense.getVendorAccountId());
                         if (!accountOptional.isPresent())
                             throw new IllegalArgumentException("Invalid Vendor");
 
@@ -858,6 +1038,8 @@ public class ExpenseService {
                         vendorPayment.setAmountPaid(newExpense.getAmountPaid());
                         vendorPayment.setOrganizationAccountId(newExpense.getOrganizationAccountId());
                         vendorPayment.setCreditAmount(newExpense.getCreditAmount());
+                        vendorPayment.setBalanceAmount(vendorAccount.getTotalCreditAmount());
+                        vendorPayment.setVendorPaymentType(VendorPaymentType.DIRECT_PURCHASE);
                         vendorPayment.setProjectId(newExpense.getProjectId());
                         vendorPayment.setProjectId(newExpense.getProjectId());
                         if (newExpense.getCreditAmount() == 0) {
@@ -870,6 +1052,10 @@ public class ExpenseService {
                         vendorPayment.setVendorAccountId(newExpense.getVendorAccountId());
                         vendorPayment.setVendorAccountId(newExpense.getVendorAccountId());
                         vendorPayment.setExpenseId(newExpense.getId());
+                        vendorPayment.setComments(newExpense.getComments());
+                        vendorPayment.setPaymentMethodType(newExpense.getPaymentType());
+                        vendorPayment.setPaymentDocNo(newExpense.getPaymentDocNo());
+                        vendorPayment.setPaymentDocDate(newExpense.getPaymentDocDate());
                         vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
 
 
@@ -877,9 +1063,11 @@ public class ExpenseService {
 
                     } else {
 
+                        shiftPurchaseBalances(vendorAccount.getId(), vendorPayment.getId(),
+                                newExpense.getCreditAmount() - vendorPayment.getCreditAmount(), true);
                         double totalPaidAmount = vendorAccount.getTotalAmountPaid() + (newExpense.getAmountPaid() - oldExpense.getAmountPaid());
                         double totalCreditAmount = vendorAccount.getTotalCreditAmount() + (newExpense.getCreditAmount() - oldExpense.getCreditAmount());
-                        double totalAmount = vendorAccount.getTotalAmount() + (newExpense.getAmountPaid() - oldExpense.getAmountPaid()) + (newExpense.getCreditAmount() - oldExpense.getCreditAmount());
+                        double totalAmount = vendorAccount.getTotalAmount() + newExpense.getTotalAmount() - oldExpense.getTotalAmount();
 
                         vendorAccount.setTotalAmount(totalAmount);
                         vendorAccount.setTotalAmountPaid(totalPaidAmount);
@@ -889,12 +1077,20 @@ public class ExpenseService {
 
                         vendorPayment.setCreditAmount(newExpense.getCreditAmount());
                         vendorPayment.setAmountPaid(newExpense.getAmountPaid());
+                        vendorPayment.setTransactionType(purchaseTransactionType(newExpense));
+                        vendorPayment.setVendorPaymentType(VendorPaymentType.DIRECT_PURCHASE);
+                        vendorPayment.setOrganizationAccountId(newExpense.getOrganizationAccountId());
+                        vendorPayment.setProjectId(newExpense.getProjectId());
+                        vendorPayment.setComments(newExpense.getComments());
+                        vendorPayment.setPaymentMethodType(newExpense.getPaymentType());
+                        vendorPayment.setPaymentDocNo(newExpense.getPaymentDocNo());
+                        vendorPayment.setPaymentDocDate(newExpense.getPaymentDocDate());
                         vendorPayment.setUpdatedBy(loggedInUser);
 
                         vendorAccountDetailRepo.save(vendorPayment);
                     }
 
-                    if (newExpense.getProjectId() != oldExpense.getProjectId()) {
+                    if (!Objects.equals(newExpense.getProjectId(), oldExpense.getProjectId())) {
 
                         Optional<Project> newProjectOptional = projectRepo.findById(newExpense.getProjectId());
                         if (newProjectOptional.isEmpty())
@@ -902,6 +1098,7 @@ public class ExpenseService {
 
                         oldProject.setTotalAmount(oldProject.getTotalAmount() - oldExpense.getTotalAmount());
                         oldProject.setConstructionAmount(oldProject.getConstructionAmount() - oldExpense.getTotalAmount());
+                        oldProject.setUpdatedBy(loggedInUser);
 
                         projectRepo.save(oldProject);
 
@@ -937,7 +1134,7 @@ public class ExpenseService {
             } // handling type change
             else if (newExpense.getExpenseType().equals(com.rem.backend.enums.ExpenseType.MISCELLANEOUS)) {
 
-                Optional<OrganizationAccount> organizationAccountOptional = organizationAccoutRepo.findById(newExpense.getOrganizationAccountId());
+                Optional<OrganizationAccount> organizationAccountOptional = organizationAccoutRepo.findById(oldExpense.getOrganizationAccountId());
                 if (organizationAccountOptional.isEmpty())
                     throw new IllegalArgumentException("Invalid Organization Account!");
 
@@ -949,7 +1146,7 @@ public class ExpenseService {
                 OrganizationAccount organizationAccount = organizationAccountOptional.get();
                 OrganizationAccountDetail organizationAccountDetail = organizationAccountDetailOptional.get();
 
-                if (newExpense.getOrganizationAccountId() != oldExpense.getOrganizationAccountId()) {
+                if (!Objects.equals(newExpense.getOrganizationAccountId(), oldExpense.getOrganizationAccountId())) {
 
                     organizationAccount.setTotalAmount(organizationAccount.getTotalAmount() + organizationAccountDetail.getAmount());
                     organizationAccount.setUpdatedBy(loggedInUser);
@@ -963,27 +1160,32 @@ public class ExpenseService {
                     organizationAccountDetail.setComments(newExpense.getComments());
                     organizationAccountDetail.setAmount(newExpense.getAmountPaid());
                     organizationAccountDetail.setOrganizationAcctId(newExpense.getOrganizationAccountId());
+                    organizationAccountDetail.setTransactionCategory(TransactionCategory.CUSTOMER_PAYMENT);
 
 //                    TODO :: ADD NEW ROWS IN ORG ACCOUNT DETAIL
 
-                    organizationAccountService.deductFromOrgAcct(organizationAccountDetail, loggedInUser);
+                    OrganizationAccount updatedAccount = organizationAccountService.deductFromOrgAcct(organizationAccountDetail, loggedInUser);
+                    newExpense.setOrgAccountTitle(updatedAccount.getName());
 
 
                 } else {
 
                     double latestAmountOrg = organizationAccount.getTotalAmount() + (oldExpense.getAmountPaid() - newExpense.getAmountPaid());
+                    if (latestAmountOrg < 0)
+                        throw new IllegalArgumentException("Not enough funds for this account");
                     organizationAccount.setTotalAmount(latestAmountOrg);
                     organizationAccount.setUpdatedBy(loggedInUser);
                     organizationAccoutRepo.save(organizationAccount);
 
                     organizationAccountDetail.setAmount(newExpense.getAmountPaid());
+                    organizationAccountDetail.setProjectId(0);
+                    organizationAccountDetail.setComments(newExpense.getComments());
                     organizationAccountDetail.setUpdatedBy(loggedInUser);
                     organizationAccountDetailRepo.save(organizationAccountDetail);
                 }
             } // handling type change
 
-            if (newExpense.getCreditAmount() == 0)
-                newExpense.setPaymentStatus(PaymentStatus.PAID);
+            newExpense.setPaymentStatus(newExpense.getCreditAmount() == 0 ? PaymentStatus.PAID : getPaymentStatus(newExpense));
 
             newExpense = expenseRepo.save(newExpense);
 
@@ -993,6 +1195,9 @@ public class ExpenseService {
             expenseDetail.setOrganizationAccountId(newExpense.getOrganizationAccountId());
             expenseDetail.setOrganizationAccountTitle(newExpense.getOrgAccountTitle());
             expenseDetail.setExpenseTitle(newExpense.getExpenseTitle());
+            expenseDetail.setPaymentType(newExpense.getPaymentType());
+            expenseDetail.setPaymentDocNo(newExpense.getPaymentDocNo());
+            expenseDetail.setPaymentDocDate(newExpense.getPaymentDocDate());
             expenseDetail.setUpdatedBy(loggedInUser);
             expenseDetail.setCreatedBy(loggedInUser);
             expenseDetailRepo.save(expenseDetail);
@@ -1000,27 +1205,24 @@ public class ExpenseService {
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, newExpense);
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
 
     }
 
+    @Transactional
     public Map<String, Object> deleteExpense(long expenseId, String loggedInUser) {
 
         try {
 
-            Optional<Expense> expenseOptional = expenseRepo.findById(expenseId);
-
-            if (expenseOptional.isEmpty())
+            Expense expense = entityManager.find(Expense.class, expenseId, LockModeType.PESSIMISTIC_WRITE);
+            if (expense == null)
                 throw new IllegalArgumentException("Invalid Expense");
-
-            Expense expense = expenseOptional.get();
-
-            if (expense.getExpenseType().equals(com.rem.backend.enums.ExpenseType.HISTORICAL))
-                throw new IllegalArgumentException("Historical Expense cannot be deleted!");
 
             ValidationService.validate(expense.getId(), "Expense");
             ValidationService.validate(loggedInUser, "logged in user");
@@ -1029,7 +1231,10 @@ public class ExpenseService {
             ValidationService.validate(expense.getTotalAmount(), "total amount");
             ValidationService.validate(expense.getOrganizationId(), "organization id");
             ValidationService.validate(expense.getOrganizationAccountId(), "organization account id");
-
+            VendorPayment originalPurchase = ensureEditableExpense(expense);
+            validateExpenseReferences(expense);
+            if (organizationAccountDetailRepo.findByExpenseId(expense.getId()).isEmpty())
+                throw new IllegalArgumentException("Invalid Organization Account Detail");
 
             if (expense.getExpenseType().equals(com.rem.backend.enums.ExpenseType.CONSTRUCTION)) {
 
@@ -1052,15 +1257,16 @@ public class ExpenseService {
                     organizationAccountDetailRepo.deleteByExpenseId(expense.getId());
                 }
 
-                Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findById(expense.getVendorAccountId());
+                Optional<VendorAccount> vendorAccountOptional = vendorAccountRepo.findByIdForUpdate(expense.getVendorAccountId());
                 if (vendorAccountOptional.isPresent()) {
                     VendorAccount account = vendorAccountOptional.get();
+                    shiftPurchaseBalances(account.getId(), originalPurchase.getId(), -originalPurchase.getCreditAmount(), false);
                     account.setTotalAmount(account.getTotalAmount() - expense.getTotalAmount());
                     account.setTotalCreditAmount(account.getTotalCreditAmount() - expense.getCreditAmount());
-                    account.setTotalAmountPaid(account.getTotalCreditAmount() - expense.getAmountPaid());
+                    account.setTotalAmountPaid(account.getTotalAmountPaid() - expense.getAmountPaid());
                     account.setUpdatedBy(loggedInUser);
                     vendorAccountRepo.save(account);
-                    vendorAccountDetailRepo.deleteByExpenseId(expense.getId());
+                    vendorAccountDetailRepo.delete(originalPurchase);
                 }
 
             } else {
@@ -1082,8 +1288,10 @@ public class ExpenseService {
             return ResponseMapper.buildResponse(Responses.SUCCESS, "Successfully Deleted!");
 
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
@@ -1099,10 +1307,14 @@ public class ExpenseService {
             ValidationService.validate(expenseDetail.getExpenseId(), "expense id");
             ValidationService.validate(expenseDetail.getAmountPaid(), "amount");
             ValidationService.validate(expenseDetail.getOrganizationAccountId(), "org account");
+            ValidationService.validate(expenseDetail.getPaymentType(), "payment type");
             ValidationService.validate(loggedInUser, "loggedInUser");
+            if (expenseDetail.getId() != 0 || !Double.isFinite(expenseDetail.getAmountPaid())
+                    || expenseDetail.getAmountPaid() <= 0)
+                throw new IllegalArgumentException("A new payment must have a positive amount");
 
-            Optional<Expense> expenseOptional = expenseRepo.findById(expenseDetail.getExpenseId());
-            if (expenseOptional.isEmpty())
+            Expense expense = entityManager.find(Expense.class, expenseDetail.getExpenseId(), LockModeType.PESSIMISTIC_WRITE);
+            if (expense == null)
                 throw new IllegalArgumentException("Invalid Expense!");
 
 
@@ -1110,21 +1322,43 @@ public class ExpenseService {
             if (organizationAccountOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid Account!");
 
-            Expense expense = expenseOptional.get();
             OrganizationAccount organizationAccount = organizationAccountOptional.get();
-
-            if (expenseDetail.getAmountPaid() + expense.getAmountPaid() > expense.getTotalAmount())
+            if (expense.getExpenseType() != com.rem.backend.enums.ExpenseType.CONSTRUCTION
+                    && expense.getExpenseType() != com.rem.backend.enums.ExpenseType.HISTORICAL)
+                throw new IllegalArgumentException("Expense has no vendor debt");
+            if (expense.getPdcStatus() != null || pdcRecordRepo.findByExpenseId(expense.getId()).isPresent())
+                throw new IllegalArgumentException("PDC expenses cannot be settled here");
+            validateExpenseAmounts(expense);
+            if (organizationAccount.getOrganizationId() != expense.getOrganizationId())
+                throw new IllegalArgumentException("Organization account belongs to another organization");
+            if (expenseDetail.getAmountPaid() > expense.getCreditAmount())
                 throw new IllegalArgumentException("Exceed to total Amount!");
-
-            double lastCreditAmount = expense.getCreditAmount();
-            expense.setAmountPaid(expense.getAmountPaid() + expenseDetail.getAmountPaid());
-            expense.setCreditAmount(expense.getCreditAmount() - expenseDetail.getAmountPaid());
+            VendorAccount vendorAccount = vendorAccountRepo.findByIdForUpdate(expense.getVendorAccountId())
+                    .orElseThrow(() -> new IllegalArgumentException("Invalid Vendor"));
+            if (vendorAccount.getOrganizationId() != expense.getOrganizationId())
+                throw new IllegalArgumentException("Vendor belongs to another organization");
+            if (vendorAccount.getTotalCreditAmount() < expenseDetail.getAmountPaid())
+                throw new IllegalArgumentException("Payment exceeds vendor credit");
+            List<VendorPayment> linkedPayments = vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(vendorAccount.getId())
+                    .stream().filter(payment -> payment.getExpenseId() == expense.getId()).collect(Collectors.toList());
+            boolean hasPurchase = linkedPayments.stream()
+                    .anyMatch(payment -> payment.getVendorPaymentType() == null
+                            || payment.getVendorPaymentType() == VendorPaymentType.DIRECT_PURCHASE);
+            if (linkedPayments.stream().anyMatch(payment -> payment.getVendorPaymentType() == VendorPaymentType.PDC_CLEARANCE)
+                    || (expense.getExpenseType() == com.rem.backend.enums.ExpenseType.CONSTRUCTION
+                    && !hasPurchase && linkedPayments.stream()
+                    .anyMatch(payment -> payment.getVendorPaymentType() == VendorPaymentType.DUE_CLEARANCE)))
+                throw new IllegalArgumentException("PDC or clearance expense cannot be settled here");
+            double remainingExpenseCredit = expense.getCreditAmount() - expenseDetail.getAmountPaid();
+            expense.setAmountPaid(remainingExpenseCredit == 0 ? expense.getTotalAmount()
+                    : expense.getAmountPaid() + expenseDetail.getAmountPaid());
+            expense.setCreditAmount(remainingExpenseCredit);
             expense.setPaymentStatus(getPaymentStatus(expense));
             expenseRepo.save(expense);
 
 //          SETTLING ORG ACCOUNT
             OrganizationAccountDetail organizationAccountDetail = new OrganizationAccountDetail();
-            organizationAccountDetail.setProjectId(expense.getProjectId());
+            organizationAccountDetail.setProjectId(expense.getProjectId() == null ? 0 : expense.getProjectId());
             organizationAccountDetail.setComments("Paying Debt of " + expense.getVendorName() + " for " + expense.getExpenseTitle());
             organizationAccountDetail.setAmount(expenseDetail.getAmountPaid());
             organizationAccountDetail.setTransactionCategory(TransactionCategory.CUSTOMER_PAYMENT);
@@ -1133,11 +1367,6 @@ public class ExpenseService {
 
 
 //          SETTLING VENDOR ACCOUNT
-            Optional<VendorAccount> accountOptional = vendorAccountRepo.findById(expense.getVendorAccountId());
-            if (!accountOptional.isPresent())
-                throw new IllegalArgumentException("Invalid Vendor");
-
-            VendorAccount vendorAccount = accountOptional.get();
             vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + expenseDetail.getAmountPaid());
             double remainingCreditBalance = vendorAccount.getTotalCreditAmount() - expenseDetail.getAmountPaid();
             vendorAccount.setTotalCreditAmount(remainingCreditBalance);
@@ -1149,15 +1378,16 @@ public class ExpenseService {
             vendorPayment.setBalanceAmount(remainingCreditBalance);
             vendorPayment.setOrganizationAccountId(expenseDetail.getOrganizationAccountId());
             vendorPayment.setVendorPaymentType(VendorPaymentType.DUE_CLEARANCE);
-//            vendorPayment.setCreditAmount(lastCreditAmount - expenseDetail.getAmountPaid());
-//            if (expense.getCreditAmount() - expenseDetail.getAmountPaid() > 0) {
-//                vendorPayment.setTransactionType(TransactionType.DEBIT_CREDIT);
-//            } else {
-//            }
+            vendorPayment.setPaymentMethodType(expenseDetail.getPaymentType());
+            if (expenseDetail.getPaymentType() == PaymentType.CHEQUE || expenseDetail.getPaymentType() == PaymentType.PAY_ORDER) {
+                vendorPayment.setPaymentDocNo(expenseDetail.getPaymentDocNo());
+                vendorPayment.setPaymentDocDate(expenseDetail.getPaymentDocDate());
+            }
 
-            vendorPayment.setProjectId(expense.getProjectId());
+            vendorPayment.setProjectId(expense.getProjectId() == null ? 0 : expense.getProjectId());
             vendorPayment.setTransactionType(TransactionType.DEBIT);
             vendorPayment.setVendorAccountId(expense.getVendorAccountId());
+            vendorPayment.setExpenseId(expense.getId());
             vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
 
 

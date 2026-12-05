@@ -2,9 +2,11 @@ package com.rem.backend.repository;
 
 import com.rem.backend.entity.pdc.PdcRecord;
 import com.rem.backend.enums.PdcStatus;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -14,6 +16,12 @@ import java.util.Optional;
 
 @Repository
 public interface PdcRecordRepo extends JpaRepository<PdcRecord, Long> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM PdcRecord p WHERE p.id = :id")
+    Optional<PdcRecord> findByIdForUpdate(@Param("id") Long id);
+
+    boolean existsByVendorAccountId(Long vendorAccountId);
 
     // Find all PDC records by organization and status
     Page<PdcRecord> findAllByOrganizationIdAndStatus(

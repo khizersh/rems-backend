@@ -1,7 +1,7 @@
 package com.rem.backend.accountmanagement.service;
 
 import com.rem.backend.dto.analytic.DateRangeRequest;
-import com.rem.backend.dto.analytic.OrganizationAccountDetailProjection;
+import com.rem.backend.dto.analytic.TransactionSummaryRow;
 import com.rem.backend.dto.orgAccount.TransferFundRequest;
 import com.rem.backend.accountmanagement.entity.OrganizationAccount;
 import com.rem.backend.accountmanagement.entity.OrganizationAccountDetail;
@@ -10,20 +10,23 @@ import com.rem.backend.enums.TransactionType;
 import com.rem.backend.repository.OrganizationAccountDetailRepo;
 import com.rem.backend.repository.OrganizationAccoutRepo;
 import com.rem.backend.repository.ProjectRepo;
-import com.rem.backend.repository.VendorAccountDetailRepo;
+import com.rem.backend.repository.TransactionSummaryRepository;
 import com.rem.backend.utility.ResponseMapper;
 import com.rem.backend.utility.Responses;
 import com.rem.backend.utility.Utility;
 import com.rem.backend.utility.ValidationService;
 import jakarta.transaction.Transactional;
 import lombok.AllArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.List;
@@ -31,12 +34,13 @@ import java.util.Optional;
 
 @Service
 @AllArgsConstructor
+@Slf4j
 public class OrganizationAccountService {
 
     private final OrganizationAccoutRepo organizationAccountRepo;
     private final OrganizationAccountDetailRepo organizationAccountDetailRepo;
     private final ProjectRepo projectRepo;
-    private final VendorAccountDetailRepo vendorAccountDetailRepo;
+    private final TransactionSummaryRepository transactionSummaryRepository;
 
     public Map<String, Object> getOrgAccountsByOrgId(long orgId) {
         try {
@@ -52,109 +56,74 @@ public class OrganizationAccountService {
     }
 
     public Map<String, Object> getAccountDetailsByDateRangeAndByAccount(DateRangeRequest request, Pageable pageable) {
-        Page<OrganizationAccountDetailProjection> response = null;
         try {
-            ValidationService.validate(request.getOrganizationId(), "organization id");
-            ValidationService.validate(request.getStartDate(), "start date");
-            ValidationService.validate(request.getEndDate(), "end date");
-            ValidationService.validate(request.getFilteredBy(), "filtered By");
-            ValidationService.validate(request.getTransactionType(), "Transaction type");
-
-            LocalDateTime startDate = Utility.getStartOfDay(request.getStartDate());
-            LocalDateTime endDate = Utility.getEndOfDay(request.getEndDate());
-
-
-            if (request.getTransactionType().equals(TransactionType.CREDIT)) {
-                response = vendorAccountDetailRepo.findVendorPaymentsProjectionByOrganizationAndDateRangeWithoutPagination(
-                        request.getOrganizationId(),
-                        startDate,
-                        endDate,
-                        pageable);
-
-
-            } else {
-                if (request.getFilteredBy() == null || request.getFilteredBy().equals("all")) {
-                    response = organizationAccountDetailRepo.findAllByOrganizationIdAndDateRange(
-                            request.getOrganizationId(),
-                            startDate,
-                            endDate,
-                            pageable);
-
-                } else {
-
-                    ValidationService.validate(request.getFilteredId(), "Account");
-                    response = organizationAccountDetailRepo.
-                            findAllByOrgAndAccountAndDateRange(
-                                    request.getOrganizationId(),
-                                    request.getFilteredId(),
-                                    startDate,
-                                    endDate,
-                                    pageable
-                            );
-                }
-            }
-
-
-
-            return ResponseMapper.buildResponse(Responses.SUCCESS, response);
-
+            SummaryFilter filter = validateSummaryFilter(request);
+            Page<TransactionSummaryRow> rows = transactionSummaryRepository.findPage(
+                    request.getOrganizationId(), filter.accountId(), request.getTransactionType(),
+                    filter.start(), filter.end(), pageable);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, rows);
         } catch (IllegalArgumentException e) {
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
-            e.printStackTrace();
+            log.error("Failed to load transaction summary", e);
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
     }
 
 
     public Map<String, Object> getAccountDetailsByDateRangeAndByAccountWithoutPagination(DateRangeRequest request) {
-        List<OrganizationAccountDetailProjection> response = null;
         try {
-            ValidationService.validate(request.getOrganizationId(), "organization id");
-            ValidationService.validate(request.getStartDate(), "start date");
-            ValidationService.validate(request.getEndDate(), "end date");
-            ValidationService.validate(request.getFilteredBy(), "filtered By");
-
-            LocalDateTime startDate = Utility.getStartOfDay(request.getStartDate());
-            LocalDateTime endDate = Utility.getEndOfDay(request.getEndDate());
-
-
-            if (request.getTransactionType().equals(TransactionType.CREDIT)) {
-                response = vendorAccountDetailRepo.findVendorPaymentsProjectionByOrganizationAndDateRangeWithoutPagination(
-                        request.getOrganizationId(),
-                        startDate,
-                        endDate);
-
-
-            } else {
-                if (request.getFilteredBy() == null || request.getFilteredBy().equals("all")) {
-                    response = organizationAccountDetailRepo.findAllByOrganizationIdAndDateRangeWithoutPagination(
-                            request.getOrganizationId(),
-                            startDate,
-                            endDate
-                    );
-
-                } else {
-
-                    ValidationService.validate(request.getFilteredId(), "Account");
-                    response = organizationAccountDetailRepo.
-                            findAllByOrgAndAccountAndDateRangeWithoutPagination(
-                                    request.getOrganizationId(),
-                                    request.getFilteredId(),
-                                    startDate,
-                                    endDate
-                            );
-                }
-            }
-
-            return ResponseMapper.buildResponse(Responses.SUCCESS, response);
-
+            SummaryFilter filter = validateSummaryFilter(request);
+            Sort sort = Sort.by("asc".equalsIgnoreCase(request.getSortDir())
+                    ? Sort.Direction.ASC : Sort.Direction.DESC, request.getSortBy());
+            List<TransactionSummaryRow> rows = transactionSummaryRepository.findAll(
+                    request.getOrganizationId(), filter.accountId(), request.getTransactionType(),
+                    filter.start(), filter.end(), sort);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, rows);
         } catch (IllegalArgumentException e) {
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
-            e.printStackTrace();
+            log.error("Failed to load transaction summary for print", e);
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
+    }
+
+    private SummaryFilter validateSummaryFilter(DateRangeRequest request) {
+        ValidationService.validate(request, "request");
+        if (request.getOrganizationId() <= 0) {
+            throw new IllegalArgumentException("Organization id must be greater than zero");
+        }
+        ValidationService.validate(request.getTransactionType(), "Transaction type");
+        if (request.getStartDate() == null || request.getStartDate().isBlank()
+                || request.getEndDate() == null || request.getEndDate().isBlank()) {
+            throw new IllegalArgumentException("Start date and end date are required");
+        }
+        LocalDateTime start;
+        LocalDateTime end;
+        try {
+            start = Utility.getStartOfDay(request.getStartDate());
+            end = Utility.getStartOfDay(request.getEndDate()).plusDays(1);
+        } catch (DateTimeParseException e) {
+            throw new IllegalArgumentException("Dates must use the format d-M-yyyy", e);
+        }
+        if (!start.isBefore(end)) {
+            throw new IllegalArgumentException("Start date cannot be after end date");
+        }
+        Long accountId = null;
+        String filteredBy = request.getFilteredBy();
+        boolean accountSelected = filteredBy == null || filteredBy.isBlank()
+                ? request.getFilteredId() != 0
+                : !filteredBy.equalsIgnoreCase("all");
+        if (accountSelected) {
+            if (request.getFilteredId() <= 0) {
+                throw new IllegalArgumentException("Account id must be greater than zero");
+            }
+            accountId = request.getFilteredId();
+        }
+        return new SummaryFilter(accountId, start, end);
+    }
+
+    private record SummaryFilter(Long accountId, LocalDateTime start, LocalDateTime end) {
     }
 
 
@@ -252,6 +221,7 @@ public class OrganizationAccountService {
             OrganizationAccount organizationAccount = organizationAccountOptional.get();
             organizationAccount.setTotalAmount(organizationAccount.getTotalAmount() + organizationAccountDetail.getAmount());
 
+            organizationAccountDetail.setTransactionType(TransactionType.DEBIT);
             organizationAccountDetail.setCreatedBy(loggedInUser);
             organizationAccountDetail.setUpdatedBy(loggedInUser);
             organizationAccountRepo.save(organizationAccount);

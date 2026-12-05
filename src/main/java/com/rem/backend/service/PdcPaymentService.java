@@ -67,8 +67,10 @@ public class PdcPaymentService {
             // Validations
             if (pdcRecord.getChequeDate().isBefore(LocalDate.now()))
                 throw new IllegalArgumentException("Cheque date must be today or a future date");
-            if (pdcRecord.getAmount() <= 0)
+            if (!Double.isFinite(pdcRecord.getAmount()) || pdcRecord.getAmount() <= 0)
                 throw new IllegalArgumentException("Amount must be greater than 0");
+            if (pdcRecord.getId() != 0)
+                throw new IllegalArgumentException("A new PDC cannot have an id");
 
             // Check for duplicate cheque number
             Optional<PdcRecord> existingPdc = pdcRecordRepo.findByChequeNumberAndOrganizationId(
@@ -77,16 +79,20 @@ public class PdcPaymentService {
                 throw new IllegalArgumentException("A PDC with cheque number '" + pdcRecord.getChequeNumber() + "' already exists");
 
             // Validate vendor
-            Optional<VendorAccount> vendorOpt = vendorAccountRepo.findById(pdcRecord.getVendorAccountId());
+            Optional<VendorAccount> vendorOpt = vendorAccountRepo.findByIdForUpdate(pdcRecord.getVendorAccountId());
             if (vendorOpt.isEmpty())
                 throw new IllegalArgumentException("Invalid vendor account");
 
             VendorAccount vendorAccount = vendorOpt.get();
+            if (vendorAccount.getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Vendor does not belong to the organization");
 
             // Validate organization account
             Optional<OrganizationAccount> orgAcctOpt = organizationAccountRepo.findById(pdcRecord.getOrganizationAccountId());
             if (orgAcctOpt.isEmpty())
                 throw new IllegalArgumentException("Invalid organization account");
+            if (orgAcctOpt.get().getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Organization account does not belong to the organization");
 
             // Increase vendor payable (credit amount)
             vendorAccount.setTotalAmount(vendorAccount.getTotalAmount() + pdcRecord.getAmount());
@@ -112,6 +118,8 @@ public class PdcPaymentService {
 
             // Set PDC status
             pdcRecord.setStatus(PdcStatus.PENDING);
+            pdcRecord.setPaidAmount(0);
+            pdcRecord.setExpenseId(null);
             pdcRecord.setCreatedBy(loggedInUser);
             pdcRecord.setUpdatedBy(loggedInUser);
             pdcRecord.setVendorName(vendorAccount.getName());
@@ -165,7 +173,7 @@ public class PdcPaymentService {
             ValidationService.validate(pdcId, "pdc id");
 
             // 1. Fetch PDC record
-            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findById(pdcId);
+            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findByIdForUpdate(pdcId);
             if (pdcOpt.isEmpty())
                 throw new IllegalArgumentException("PDC record not found");
 
@@ -178,18 +186,35 @@ public class PdcPaymentService {
             if (pdcRecord.getStatus().equals(PdcStatus.FAILED))
                 throw new IllegalArgumentException("This PDC has been marked as failed. Cannot clear a failed PDC.");
 
+            if (!Double.isFinite(pdcRecord.getAmount()) || pdcRecord.getAmount() <= 0
+                    || !Double.isFinite(pdcRecord.getPaidAmount()) || pdcRecord.getPaidAmount() < 0)
+                throw new IllegalArgumentException("Invalid PDC amount or paid amount");
+            double remainingAmount = pdcRecord.getAmount() - pdcRecord.getPaidAmount();
+            if (!Double.isFinite(remainingAmount) || remainingAmount <= 0)
+                throw new IllegalArgumentException("PDC has no remaining amount to clear");
+
+            VendorAccount vendorAccount = vendorAccountRepo.findByIdForUpdate(pdcRecord.getVendorAccountId())
+                    .orElseThrow(() -> new IllegalArgumentException("Vendor account not found"));
+            if (vendorAccount.getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Vendor does not belong to the organization");
+            if (!Double.isFinite(vendorAccount.getTotalCreditAmount())
+                    || vendorAccount.getTotalCreditAmount() < remainingAmount)
+                throw new IllegalArgumentException("PDC payment exceeds vendor credit");
+
             // 3. Validate organization account balance
             Optional<OrganizationAccount> orgAccountOpt = organizationAccountRepo.findById(pdcRecord.getOrganizationAccountId());
             if (orgAccountOpt.isEmpty())
                 throw new IllegalArgumentException("Organization account not found");
 
             OrganizationAccount organizationAccount = orgAccountOpt.get();
-            double remainingAmount = organizationAccount.getTotalAmount() - pdcRecord.getAmount();
+            if (organizationAccount.getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Organization account does not belong to the organization");
+            double accountBalance = organizationAccount.getTotalAmount() - remainingAmount;
 
-            if (remainingAmount < 0)
+            if (accountBalance < 0)
                 throw new IllegalArgumentException("Insufficient balance in account: " + organizationAccount.getName()
                         + ". Available: " + organizationAccount.getTotalAmount()
-                        + ", Required: " + pdcRecord.getAmount());
+                        + ", Required: " + remainingAmount);
 
             // 4. CREATE NEW EXPENSE (not update existing)
             Expense expense = new Expense();
@@ -199,9 +224,9 @@ public class PdcPaymentService {
             expense.setUnitId(pdcRecord.getUnitId());
             expense.setExpenseTypeId(pdcRecord.getExpenseTypeId() != null ? pdcRecord.getExpenseTypeId() : 0);
             expense.setOrganizationAccountId(pdcRecord.getOrganizationAccountId());
-            expense.setAmountPaid(pdcRecord.getAmount());
+            expense.setAmountPaid(remainingAmount);
             expense.setCreditAmount(0);
-            expense.setTotalAmount(pdcRecord.getAmount());
+            expense.setTotalAmount(remainingAmount);
             expense.setPaymentStatus(PaymentStatus.PAID);
             expense.setPaymentType(PaymentType.CHEQUE);
             expense.setPdcStatus(PdcStatus.CLEARED);
@@ -215,10 +240,7 @@ public class PdcPaymentService {
             expense.setUpdatedBy(loggedInUser);
 
             // Get vendor and project names
-            Optional<VendorAccount> vendorOpt = vendorAccountRepo.findById(pdcRecord.getVendorAccountId());
-            if (vendorOpt.isPresent()) {
-                expense.setVendorName(vendorOpt.get().getName());
-            }
+            expense.setVendorName(vendorAccount.getName());
 
             if (pdcRecord.getProjectId() != null && pdcRecord.getProjectId() > 0) {
                 Optional<Project> projectOpt = projectRepo.findById(pdcRecord.getProjectId());
@@ -239,7 +261,7 @@ public class PdcPaymentService {
             orgAcctDetail.setExpenseId(expense.getId());
             orgAcctDetail.setComments("PDC Clearance - Cheque #" + pdcRecord.getChequeNumber()
                     + " | " + expense.getExpenseTitle());
-            orgAcctDetail.setAmount(pdcRecord.getAmount());
+            orgAcctDetail.setAmount(remainingAmount);
             orgAcctDetail.setTransactionCategory(TransactionCategory.CUSTOMER_PAYMENT);
             orgAcctDetail.setOrganizationAcctId(pdcRecord.getOrganizationAccountId());
             orgAcctDetail.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
@@ -249,7 +271,7 @@ public class PdcPaymentService {
             // 6. Create expense detail record
             ExpenseDetail expenseDetail = new ExpenseDetail();
             expenseDetail.setExpenseId(expense.getId());
-            expenseDetail.setAmountPaid(pdcRecord.getAmount());
+            expenseDetail.setAmountPaid(remainingAmount);
             expenseDetail.setOrganizationAccountId(pdcRecord.getOrganizationAccountId());
             expenseDetail.setOrganizationAccountTitle(organizationAccount.getName());
             expenseDetail.setExpenseTitle(expense.getExpenseTitle());
@@ -260,33 +282,31 @@ public class PdcPaymentService {
             expenseDetail.setUpdatedBy(loggedInUser);
             expenseDetailRepo.save(expenseDetail);
 
-            // 7. Decrease vendor payable (was increased during PDC creation)
-            if (vendorOpt.isPresent()) {
-                VendorAccount vendorAccount = vendorOpt.get();
-                vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + pdcRecord.getAmount());
-                double updatedCreditBalance = vendorAccount.getTotalCreditAmount() - pdcRecord.getAmount();
-                vendorAccount.setTotalCreditAmount(Math.max(updatedCreditBalance, 0));
-                vendorAccount.setUpdatedBy(loggedInUser);
-                vendorAccountRepo.save(vendorAccount);
+            // 7. Decrease the vendor's existing payable
+            vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + remainingAmount);
+            double updatedCreditBalance = vendorAccount.getTotalCreditAmount() - remainingAmount;
+            vendorAccount.setTotalCreditAmount(updatedCreditBalance);
+            vendorAccount.setUpdatedBy(loggedInUser);
+            vendorAccountRepo.save(vendorAccount);
 
-                // Create vendor payment record
-                VendorPayment vendorPayment = new VendorPayment();
-                vendorPayment.setAmountPaid(pdcRecord.getAmount());
-                vendorPayment.setOrganizationAccountId(pdcRecord.getOrganizationAccountId());
-                vendorPayment.setCreditAmount(0);
-                vendorPayment.setBalanceAmount(Math.max(updatedCreditBalance, 0));
-                vendorPayment.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
-                vendorPayment.setTransactionType(TransactionType.DEBIT);
-                vendorPayment.setVendorPaymentType(VendorPaymentType.DUE_CLEARANCE);
-                vendorPayment.setVendorAccountId(pdcRecord.getVendorAccountId());
-                vendorPayment.setExpenseId(expense.getId());
-                vendorPayment.setComments("PDC Cleared - Cheque #" + pdcRecord.getChequeNumber());
-                vendorPayment.setPaymentMethodType(PaymentType.CHEQUE);
-                vendorPayment.setPaymentDocNo(pdcRecord.getChequeNumber());
-                vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
-            }
+            // Create vendor payment record
+            VendorPayment vendorPayment = new VendorPayment();
+            vendorPayment.setAmountPaid(remainingAmount);
+            vendorPayment.setOrganizationAccountId(pdcRecord.getOrganizationAccountId());
+            vendorPayment.setCreditAmount(0);
+            vendorPayment.setBalanceAmount(updatedCreditBalance);
+            vendorPayment.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
+            vendorPayment.setTransactionType(TransactionType.DEBIT);
+            vendorPayment.setVendorPaymentType(VendorPaymentType.DUE_CLEARANCE);
+            vendorPayment.setVendorAccountId(pdcRecord.getVendorAccountId());
+            vendorPayment.setExpenseId(expense.getId());
+            vendorPayment.setComments("PDC Cleared - Cheque #" + pdcRecord.getChequeNumber());
+            vendorPayment.setPaymentMethodType(PaymentType.CHEQUE);
+            vendorPayment.setPaymentDocNo(pdcRecord.getChequeNumber());
+            vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
 
             // 8. Update PDC record status and link to expense
+            pdcRecord.setPaidAmount(pdcRecord.getAmount());
             pdcRecord.setStatus(PdcStatus.CLEARED);
             pdcRecord.setExpenseId(expense.getId());
             pdcRecord.setUpdatedBy(loggedInUser);
@@ -322,7 +342,7 @@ public class PdcPaymentService {
             ValidationService.validate(loggedInUser, "logged in user");
             ValidationService.validate(pdcId, "pdc id");
 
-            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findById(pdcId);
+            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findByIdForUpdate(pdcId);
             if (pdcOpt.isEmpty())
                 throw new IllegalArgumentException("PDC record not found");
 
@@ -475,11 +495,11 @@ public class PdcPaymentService {
             ValidationService.validate(organizationAccountId, "organization account id");
             ValidationService.validate(paymentType, "payment type");
 
-            if (paymentAmount <= 0)
+            if (!Double.isFinite(paymentAmount) || paymentAmount <= 0)
                 throw new IllegalArgumentException("Payment amount must be greater than 0");
 
             // 1. Fetch PDC record
-            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findById(pdcId);
+            Optional<PdcRecord> pdcOpt = pdcRecordRepo.findByIdForUpdate(pdcId);
             if (pdcOpt.isEmpty())
                 throw new IllegalArgumentException("PDC record not found");
 
@@ -493,10 +513,23 @@ public class PdcPaymentService {
                 throw new IllegalArgumentException("Cannot make payment for a failed PDC");
 
             // 3. Check if payment amount exceeds remaining amount
+            if (!Double.isFinite(pdcRecord.getAmount()) || pdcRecord.getAmount() <= 0
+                    || !Double.isFinite(pdcRecord.getPaidAmount()) || pdcRecord.getPaidAmount() < 0)
+                throw new IllegalArgumentException("Invalid PDC amount or paid amount");
             double remainingAmount = pdcRecord.getAmount() - pdcRecord.getPaidAmount();
+            if (!Double.isFinite(remainingAmount) || remainingAmount <= 0)
+                throw new IllegalArgumentException("PDC has no remaining amount to clear");
             if (paymentAmount > remainingAmount)
                 throw new IllegalArgumentException("Payment amount (" + paymentAmount
                         + ") exceeds remaining PDC amount (" + remainingAmount + ")");
+
+            VendorAccount vendorAccount = vendorAccountRepo.findByIdForUpdate(pdcRecord.getVendorAccountId())
+                    .orElseThrow(() -> new IllegalArgumentException("Vendor account not found"));
+            if (vendorAccount.getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Vendor does not belong to the organization");
+            if (!Double.isFinite(vendorAccount.getTotalCreditAmount())
+                    || vendorAccount.getTotalCreditAmount() < paymentAmount)
+                throw new IllegalArgumentException("PDC payment exceeds vendor credit");
 
             // 4. Validate organization account balance
             Optional<OrganizationAccount> orgAccountOpt = organizationAccountRepo.findById(organizationAccountId);
@@ -504,6 +537,8 @@ public class PdcPaymentService {
                 throw new IllegalArgumentException("Organization account not found");
 
             OrganizationAccount organizationAccount = orgAccountOpt.get();
+            if (organizationAccount.getOrganizationId() != pdcRecord.getOrganizationId())
+                throw new IllegalArgumentException("Organization account does not belong to the organization");
             double accountBalance = organizationAccount.getTotalAmount() - paymentAmount;
 
             if (accountBalance < 0)
@@ -523,6 +558,8 @@ public class PdcPaymentService {
             expense.setCreditAmount(0);
             expense.setTotalAmount(paymentAmount);
             expense.setPaymentStatus(PaymentStatus.PAID);
+            expense.setExpenseType(ExpenseType.CONSTRUCTION);
+            expense.setPaymentType(paymentType);
             expense.setPdcStatus(null); // Not directly from PDC clearance
             expense.setExpenseTitle(pdcRecord.getTitle() + " - Partial Payment");
             expense.setComments("Partial payment for PDC #" + pdcRecord.getId() + " Cheque #" + pdcRecord.getChequeNumber()
@@ -531,10 +568,7 @@ public class PdcPaymentService {
             expense.setUpdatedBy(loggedInUser);
 
             // Get vendor and project names
-            Optional<VendorAccount> vendorOpt = vendorAccountRepo.findById(pdcRecord.getVendorAccountId());
-            if (vendorOpt.isPresent()) {
-                expense.setVendorName(vendorOpt.get().getName());
-            }
+            expense.setVendorName(vendorAccount.getName());
 
             if (pdcRecord.getProjectId() != null && pdcRecord.getProjectId() > 0) {
                 Optional<Project> projectOpt = projectRepo.findById(pdcRecord.getProjectId());
@@ -575,34 +609,32 @@ public class PdcPaymentService {
             expenseDetail.setUpdatedBy(loggedInUser);
             expenseDetailRepo.save(expenseDetail);
 
-            if (vendorOpt.isPresent()) {
-                VendorAccount vendorAccount = vendorOpt.get();
-                vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + paymentAmount);
-                double updatedCreditBalance = vendorAccount.getTotalCreditAmount() - paymentAmount;
-                vendorAccount.setTotalCreditAmount(Math.max(updatedCreditBalance, 0));
-                vendorAccount.setUpdatedBy(loggedInUser);
-                vendorAccountRepo.save(vendorAccount);
+            vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + paymentAmount);
+            double updatedCreditBalance = vendorAccount.getTotalCreditAmount() - paymentAmount;
+            vendorAccount.setTotalCreditAmount(updatedCreditBalance);
+            vendorAccount.setUpdatedBy(loggedInUser);
+            vendorAccountRepo.save(vendorAccount);
 
-                // Create vendor payment record
-                VendorPayment vendorPayment = new VendorPayment();
-                vendorPayment.setAmountPaid(paymentAmount);
-                vendorPayment.setOrganizationAccountId(organizationAccountId);
-                vendorPayment.setCreditAmount(0);
-                vendorPayment.setBalanceAmount(Math.max(updatedCreditBalance, 0));
-                vendorPayment.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
-                vendorPayment.setMaterialAmount(0);
-                vendorPayment.setTransactionType(TransactionType.DEBIT);
-                vendorPayment.setVendorPaymentType(VendorPaymentType.PDC_CLEARANCE);
-                vendorPayment.setVendorAccountId(pdcRecord.getVendorAccountId());
-                vendorPayment.setExpenseId(expense.getId());
-                vendorPayment.setComments("Partial payment for PDC #" + pdcRecord.getId() + " Cheque #" + pdcRecord.getChequeNumber());
-                vendorPayment.setPaymentMethodType(paymentType);
-                vendorPayment.setPaymentDocNo(paymentDocNo);
-                vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
-            }
+            // Create vendor payment record
+            VendorPayment vendorPayment = new VendorPayment();
+            vendorPayment.setAmountPaid(paymentAmount);
+            vendorPayment.setOrganizationAccountId(organizationAccountId);
+            vendorPayment.setCreditAmount(0);
+            vendorPayment.setBalanceAmount(updatedCreditBalance);
+            vendorPayment.setProjectId(pdcRecord.getProjectId() != null ? pdcRecord.getProjectId() : 0);
+            vendorPayment.setMaterialAmount(0);
+            vendorPayment.setTransactionType(TransactionType.DEBIT);
+            vendorPayment.setVendorPaymentType(VendorPaymentType.PDC_CLEARANCE);
+            vendorPayment.setVendorAccountId(pdcRecord.getVendorAccountId());
+            vendorPayment.setExpenseId(expense.getId());
+            vendorPayment.setComments("Partial payment for PDC #" + pdcRecord.getId() + " Cheque #" + pdcRecord.getChequeNumber());
+            vendorPayment.setPaymentMethodType(paymentType);
+            vendorPayment.setPaymentDocNo(paymentDocNo);
+            vendorAccountService.addPaymentHistory(vendorPayment, loggedInUser);
 
             // 9. Update PDC record with paid amount
-            pdcRecord.setPaidAmount(pdcRecord.getPaidAmount() + paymentAmount);
+            pdcRecord.setPaidAmount(paymentAmount == remainingAmount
+                    ? pdcRecord.getAmount() : pdcRecord.getPaidAmount() + paymentAmount);
             pdcRecord.setUpdatedBy(loggedInUser);
 
             // If fully paid, mark as CLEARED

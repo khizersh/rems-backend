@@ -54,12 +54,13 @@ public class VendorAccountService {
     public Map<String, Object> paybackCredit(VendorPayment request, String loggedInUser) {
         try {
 
+            ValidationService.validate(loggedInUser, "loggedInUser");
             ValidationService.validate(request.getVendorAccountId(), "vendor");
             ValidationService.validate(request.getAmountPaid(), "amount");
             ValidationService.validate(request.getOrganizationAccountId(), "organization account");
             ValidationService.validate(request.getOrganizationId(), "organization");
 
-            VendorAccount account = vendorAccountRepository.findById(request.getVendorAccountId())
+            VendorAccount account = vendorAccountRepository.findByIdForUpdate(request.getVendorAccountId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Vendor"));
 
 
@@ -70,16 +71,29 @@ public class VendorAccountService {
                 throw new IllegalArgumentException("Your organization does not support this");
             }
 
-            if (account.getTotalCreditAmount() < request.getAmountPaid() || request.getAmountPaid() < 0) {
-                throw new IllegalArgumentException("Amount cannot exceeded to credit amount");
+            if (account.getOrganizationId() != request.getOrganizationId()) {
+                throw new IllegalArgumentException("Vendor does not belong to the organization");
             }
 
-            Optional<VendorPayment> existingTxn =
-                    vendorAccountDetailRepo.findByIdempotencyKey(request.getIdempotencyKey());
-
-            if (existingTxn.isPresent()) {
-                // IMPORTANT: return same response, no side effects
-                return ResponseMapper.buildResponse(Responses.SUCCESS, existingTxn.get());
+            if (!Double.isFinite(request.getAmountPaid()) || request.getAmountPaid() <= 0) {
+                throw new IllegalArgumentException("Amount must be greater than zero");
+            }
+            if (request.getIdempotencyKey() != null && !request.getIdempotencyKey().isBlank()) {
+                Optional<VendorPayment> existingTxn =
+                        vendorAccountDetailRepo.findByIdempotencyKey(request.getIdempotencyKey());
+                if (existingTxn.isPresent()) {
+                    VendorPayment existing = existingTxn.get();
+                    if (existing.getVendorAccountId() != request.getVendorAccountId()
+                            || Double.compare(existing.getAmountPaid(), request.getAmountPaid()) != 0
+                            || !Objects.equals(existing.getOrganizationAccountId(), request.getOrganizationAccountId())
+                            || existing.getPaymentMethodType() != request.getPaymentMethodType()) {
+                        throw new IllegalArgumentException("Idempotency key belongs to a different payment");
+                    }
+                    return ResponseMapper.buildResponse(Responses.SUCCESS, existing);
+                }
+            }
+            if (account.getTotalCreditAmount() < request.getAmountPaid()) {
+                throw new IllegalArgumentException("Amount cannot exceed vendor credit");
             }
 
             // ============================================================================
@@ -88,6 +102,14 @@ public class VendorAccountService {
             if (request.getPaymentMethodType() == PaymentType.CHEQUE) {
                 // Validate cheque-specific fields
                 ValidationService.validate(request.getPaymentDocNo(), "cheque number");
+                if (request.getOrganizationAccountId() <= 0) {
+                    throw new IllegalArgumentException("Organization account is required for a cheque");
+                }
+                OrganizationAccount chequeAccount = organizationAccoutRepo.findById(request.getOrganizationAccountId())
+                        .orElseThrow(() -> new IllegalArgumentException("Organization account not found"));
+                if (chequeAccount.getOrganizationId() != account.getOrganizationId()) {
+                    throw new IllegalArgumentException("Organization account does not belong to the vendor organization");
+                }
 
                 LocalDate chequeDate = (request.getPaymentDocDate() != null)
                         ? request.getPaymentDocDate().toLocalDate()
@@ -145,6 +167,9 @@ public class VendorAccountService {
                 OrganizationAccount orgAcct = organizationAccoutRepo.findById(orgAcctId)
                         .orElseThrow(() -> new IllegalArgumentException("Organization account not found"));
 
+                if (orgAcct.getOrganizationId() != account.getOrganizationId()) {
+                    throw new IllegalArgumentException("Organization account does not belong to the vendor organization");
+                }
                 double available = orgAcct.getTotalAmount();
                 if (available < request.getAmountPaid()) {
                     throw new IllegalArgumentException("Insufficient funds in the organization account");
@@ -169,6 +194,7 @@ public class VendorAccountService {
 
             double updatedCreditBalance = account.getTotalCreditAmount() - request.getAmountPaid();
             account.setTotalCreditAmount(updatedCreditBalance);
+            account.setTotalAmountPaid(account.getTotalAmountPaid() + request.getAmountPaid());
             account.setUpdatedBy(loggedInUser);
             vendorAccountRepository.save(account);
 
@@ -184,7 +210,8 @@ public class VendorAccountService {
             vendorPayment.setUpdatedBy(loggedInUser);
             vendorPayment.setCreatedBy(loggedInUser);
             vendorPayment.setComments(request.getComments());
-            vendorPayment.setIdempotencyKey(request.getIdempotencyKey());
+            vendorPayment.setIdempotencyKey(request.getIdempotencyKey() == null || request.getIdempotencyKey().isBlank()
+                    ? null : request.getIdempotencyKey());
             if (request.getCreatedDate() != null) {
                 vendorPayment.setCreatedDate(request.getCreatedDate());
             }
@@ -216,16 +243,22 @@ public class VendorAccountService {
             ValidationService.validate(request.getOrganizationAccountId(), "organization account");
             ValidationService.validate(request.getOrganizationId(), "organization");
 
-            VendorPayment existing = vendorAccountDetailRepo.findById(paymentId)
+            Long vendorId = vendorAccountDetailRepo.findVendorAccountIdById(paymentId)
                     .orElseThrow(() -> new IllegalArgumentException("Payback payment not found"));
+            VendorAccount vendorAccount = vendorAccountRepository.findByIdForUpdate(vendorId)
+                    .orElseThrow(() -> new IllegalArgumentException("Vendor account not found"));
+            VendorPayment existing = vendorAccountDetailRepo.findByIdForUpdate(paymentId)
+                    .orElseThrow(() -> new IllegalArgumentException("Payback payment not found"));
+            if (existing.getVendorAccountId() != vendorId) {
+                throw new IllegalArgumentException("Payment vendor changed; retry the update");
+            }
 
             if (!VendorPaymentType.DUE_CLEARANCE.equals(existing.getVendorPaymentType())) {
                 throw new IllegalArgumentException("Only DUE_CLEARANCE payments can be updated via this API");
             }
-
-            // fetch vendor account
-            VendorAccount vendorAccount = vendorAccountRepository.findById(existing.getVendorAccountId())
-                    .orElseThrow(() -> new IllegalArgumentException("Vendor account not found"));
+            if (existing.getExpenseId() != 0) {
+                throw new IllegalArgumentException("Expense or PDC payments cannot be updated as standalone paybacks");
+            }
 
             // validate organization
             Organization organization = organizationRepo.findById(request.getOrganizationId())
@@ -233,10 +266,16 @@ public class VendorAccountService {
             if (!organization.isPaybackByVendor()) {
                 throw new IllegalArgumentException("Your organization does not support this");
             }
+            if (vendorAccount.getOrganizationId() != request.getOrganizationId()) {
+                throw new IllegalArgumentException("Vendor does not belong to the organization");
+            }
 
             // primitives: amountPaid is a double (primitive) so cannot be null - use direct values
             double oldAmount = existing.getAmountPaid();
             double newAmount = request.getAmountPaid();
+            if (!Double.isFinite(newAmount) || newAmount <= 0) {
+                throw new IllegalArgumentException("Amount must be greater than zero");
+            }
             double delta = newAmount - oldAmount; // positive => more deducted from org; negative => refund to org
 
             Long oldOrgAcctId = existing.getOrganizationAccountId();
@@ -252,10 +291,14 @@ public class VendorAccountService {
             if (newOrgAcctId != null && newOrgAcctId != 0) {
                 newOrgAcct = organizationAccoutRepo.findById(newOrgAcctId)
                         .orElseThrow(() -> new IllegalArgumentException("New organization account not found"));
+                if (newOrgAcct.getOrganizationId() != vendorAccount.getOrganizationId()) {
+                    throw new IllegalArgumentException("Organization account does not belong to the vendor organization");
+                }
             }
 
             // if org account changed: refund old full amount and deduct new full amount
-            if (oldOrgAcctId != null && !Objects.equals(oldOrgAcctId, newOrgAcctId)) {
+            if (!Objects.equals(oldOrgAcctId == null || oldOrgAcctId == 0 ? null : oldOrgAcctId,
+                    newOrgAcctId == null || newOrgAcctId == 0 ? null : newOrgAcctId)) {
                 if (oldOrgAcct != null) {
                     double refunded = oldAmount;
                     double cur = oldOrgAcct.getTotalAmount();
@@ -335,14 +378,30 @@ public class VendorAccountService {
             if (newVendorCredit < 0) {
                 throw new IllegalArgumentException("Vendor credit cannot become negative");
             }
+            if (vendorAccount.getTotalAmountPaid() + delta < 0) {
+                throw new IllegalArgumentException("Vendor paid total is inconsistent; reconcile the account before updating this payment");
+            }
+            if (delta != 0) {
+                for (VendorPayment payment : vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(vendorId)) {
+                    if (payment.getId() >= existing.getId()) {
+                        double updatedBalance = payment.getBalanceAmount() - delta;
+                        if (!Double.isFinite(updatedBalance) || (delta > 0 && updatedBalance < -0.0000001)) {
+                            throw new IllegalArgumentException("Vendor history cannot safely accommodate this payment change");
+                        }
+                        payment.setBalanceAmount(updatedBalance);
+                        payment.setUpdatedBy(loggedInUser);
+                        vendorAccountDetailRepo.save(payment);
+                    }
+                }
+            }
             vendorAccount.setTotalCreditAmount(newVendorCredit);
+            vendorAccount.setTotalAmountPaid(vendorAccount.getTotalAmountPaid() + delta);
             vendorAccount.setUpdatedBy(loggedInUser);
             vendorAccountRepository.save(vendorAccount);
 
             // update payment record
             existing.setAmountPaid(newAmount);
             existing.setOrganizationAccountId(newOrgAcctId);
-            existing.setBalanceAmount(vendorAccount.getTotalCreditAmount());
             existing.setComments(request.getComments());
             existing.setUpdatedBy(loggedInUser);
             vendorAccountDetailRepo.save(existing);
@@ -516,24 +575,19 @@ public class VendorAccountService {
 
         for (VendorPayment vp : payments) {
 
-            if (VendorPaymentType.DIRECT_PURCHASE.equals(vp.getVendorPaymentType())) {
+            if (VendorPaymentType.DIRECT_PURCHASE.equals(vp.getVendorPaymentType())
+                    || VendorPaymentType.PDC_CREATION.equals(vp.getVendorPaymentType())
+                    || vp.getVendorPaymentType() == null) {
                 runningBalance += vp.getCreditAmount();
             }
 
-            if (VendorPaymentType.DUE_CLEARANCE.equals(vp.getVendorPaymentType())) {
+            if (VendorPaymentType.DUE_CLEARANCE.equals(vp.getVendorPaymentType())
+                    || VendorPaymentType.PDC_CLEARANCE.equals(vp.getVendorPaymentType())) {
                 runningBalance -= vp.getAmountPaid();
-            }
-
-            // safety guard
-            if (runningBalance < 0) {
-                runningBalance = 0;
             }
 
             vp.setBalanceAmount(runningBalance);
         }
-
-        // OPTIONAL: persist updated balances
-        vendorAccountDetailRepo.saveAll(payments);
 
         return payments;
     }
@@ -563,6 +617,7 @@ public class VendorAccountService {
             ValidationService.validate(loggedInUser, "loggedInUser");
             ValidationService.validate(vendorAccount.getName(), "name");
             ValidationService.validate(vendorAccount.getOrganizationId(), "organization");
+            validateOpeningAmounts(vendorAccount);
 
             vendorAccount.setCreatedBy(loggedInUser);
             vendorAccount.setUpdatedBy(loggedInUser);
@@ -633,6 +688,7 @@ public class VendorAccountService {
 
 
     // ✅ Update a vendor account
+    @Transactional
     public Map<String, Object> updateVendorAccount(VendorAccount vendorAccount, String loggedInUser) {
         try {
             ValidationService.validate(loggedInUser, "loggedInUser");
@@ -640,7 +696,7 @@ public class VendorAccountService {
             ValidationService.validate(vendorAccount.getName(), "name");
             ValidationService.validate(vendorAccount.getOrganizationId(), "organization");
 
-            Optional<VendorAccount> vendorAccountOptional = vendorAccountRepository.findById(vendorAccount.getId());
+            Optional<VendorAccount> vendorAccountOptional = vendorAccountRepository.findByIdForUpdate(vendorAccount.getId());
 
 
             if (vendorAccountOptional.isEmpty())
@@ -652,11 +708,32 @@ public class VendorAccountService {
                 throw new IllegalArgumentException("Invalid Call!");
 
 
-            if (isContainsTransactionHistory(vendorAccount.getId(), vendorAccount.getHistoryExpenseId()))
+            if (isContainsTransactionHistory(account.getId(), account.getHistoryExpenseId()))
                 throw new IllegalArgumentException("Cannot be edited because it has transaction history");
 
-            if (vendorAccount.getHistoryExpenseId() != null) {
-                Optional<Expense> expenseOptional = expenseRepo.findById(vendorAccount.getHistoryExpenseId());
+            validateOpeningAmounts(vendorAccount);
+            List<VendorPayment> history = vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(account.getId());
+            if (history.size() != 1 || account.getHistoryExpenseId() == null) {
+                throw new IllegalArgumentException("Opening history is missing or ambiguous; reconcile the vendor account first");
+            }
+            VendorPayment opening = history.get(0);
+            if ((opening.getVendorPaymentType() != null
+                    && opening.getVendorPaymentType() != VendorPaymentType.DIRECT_PURCHASE)
+                    || Math.abs(opening.getAmountPaid() - account.getTotalAmountPaid()) > 0.000001
+                    || Math.abs(opening.getCreditAmount() - account.getTotalCreditAmount()) > 0.000001) {
+                throw new IllegalArgumentException("Opening history does not match the vendor account; reconcile it first");
+            }
+            opening.setAmountPaid(vendorAccount.getTotalAmountPaid());
+            opening.setCreditAmount(vendorAccount.getTotalCreditAmount());
+            opening.setBalanceAmount(vendorAccount.getTotalCreditAmount());
+            opening.setVendorPaymentType(VendorPaymentType.DIRECT_PURCHASE);
+            opening.setTransactionType(vendorAccount.getTotalCreditAmount() == 0 ? TransactionType.DEBIT
+                    : vendorAccount.getTotalAmountPaid() == 0 ? TransactionType.CREDIT : TransactionType.DEBIT_CREDIT);
+            opening.setUpdatedBy(loggedInUser);
+            vendorAccountDetailRepo.save(opening);
+
+            if (account.getHistoryExpenseId() != null) {
+                Optional<Expense> expenseOptional = expenseRepo.findById(account.getHistoryExpenseId());
                 if (expenseOptional.isPresent()) {
                     Expense expense = expenseOptional.get();
                     expense.setCreditAmount(vendorAccount.getTotalCreditAmount());
@@ -675,45 +752,55 @@ public class VendorAccountService {
                         expenseDetailRepo.save(expenseDetail);
 
                     }
-
-
+                } else {
+                    throw new IllegalArgumentException("Opening expense is missing; reconcile the vendor account first");
                 }
 
             }
 
-            vendorAccount.setCreatedBy(loggedInUser);
-            vendorAccount.setUpdatedBy(loggedInUser);
-
-            return ResponseMapper.buildResponse(Responses.SUCCESS, vendorAccountRepository.save(vendorAccount));
+            account.setName(vendorAccount.getName());
+            account.setTotalAmountPaid(vendorAccount.getTotalAmountPaid());
+            account.setTotalCreditAmount(vendorAccount.getTotalCreditAmount());
+            account.setTotalAmount(vendorAccount.getTotalAmount());
+            account.setTotalBalanceAmount(vendorAccount.getTotalBalanceAmount());
+            account.setUpdatedBy(loggedInUser);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, vendorAccountRepository.save(account));
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
+        }
+    }
+
+    private void validateOpeningAmounts(VendorAccount account) {
+        double paid = account.getTotalAmountPaid();
+        double credit = account.getTotalCreditAmount();
+        double total = account.getTotalAmount();
+        if (!Double.isFinite(paid) || !Double.isFinite(credit) || !Double.isFinite(total)
+                || paid < 0 || credit < 0 || total < 0
+                || Math.abs(total - paid - credit) > 0.000001) {
+            throw new IllegalArgumentException("Opening total must equal nonnegative paid and credit amounts");
         }
     }
 
 
     public boolean isContainsTransactionHistory(long id, Long historyExpenseId) {
-        try {
-            List<Expense> expenseList = expenseRepo.findAllByVendorAccountId(id);
-            List<Expense> expenseFilteredList = expenseList;
-
-            if (historyExpenseId != null)
-                expenseFilteredList = expenseList.stream().filter(expense -> !Objects.equals(expense.getId(), historyExpenseId)).toList();
-
-            return expenseFilteredList.size() > 0;
-        } catch (Exception e) {
-            return false;
-        }
+        return pdcRecordRepo.existsByVendorAccountId(id)
+                || vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(id).size() > 1
+                || expenseRepo.findAllByVendorAccountId(id).stream()
+                .anyMatch(expense -> !Objects.equals(expense.getId(), historyExpenseId));
     }
 
 
     // ✅ Update a vendor account
+    @Transactional
     public Map<String, Object> deleteVendorAccount(Long vendorId) {
         try {
             ValidationService.validate(vendorId, "vendor account");
 
-            Optional<VendorAccount> vendorAccountOptional = vendorAccountRepository.findById(vendorId);
+            Optional<VendorAccount> vendorAccountOptional = vendorAccountRepository.findByIdForUpdate(vendorId);
 
             if (vendorAccountOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid Vendor Account!");
@@ -722,87 +809,47 @@ public class VendorAccountService {
             if (isContainsTransactionHistory(vendorId, vendorAccountOptional.get().getHistoryExpenseId()))
                 throw new IllegalArgumentException("Cannot be deleted because it has transaction history");
 
-            vendorAccountRepository.deleteById(vendorId);
-
             if (vendorAccountOptional.get().getHistoryExpenseId() != null) {
-                expenseRepo.deleteById(vendorAccountOptional.get().getHistoryExpenseId());
                 List<ExpenseDetail> expenseDetails = expenseDetailRepo.findByExpenseIdOrderByCreatedDateDesc(vendorAccountOptional.get().getHistoryExpenseId());
                 expenseDetailRepo.deleteAllInBatch(expenseDetails);
-
+                expenseRepo.deleteById(vendorAccountOptional.get().getHistoryExpenseId());
             }
+            vendorAccountDetailRepo.deleteAll(vendorAccountDetailRepo.findByVendorAccountIdOrderByIdAsc(vendorId));
+            vendorAccountRepository.deleteById(vendorId);
 
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, "Successfully deleted!");
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
     }
 
     public Map<String, Object> addPaymentHistory(VendorPayment vendorPayment, String loggedInUser) {
-        try {
-            ValidationService.validate(loggedInUser, "loggedInUser");
-            ValidationService.validate(vendorPayment.getVendorAccountId(), "account");
-            ValidationService.validate(vendorPayment.getTransactionType(), "transaction type");
-
-
-//             TODO :: DO CALCUTALITION FOR DEBOT / CREDIT AND ALSO UPDATE VENDOR ACCOUNT
-            vendorPayment.setCreatedBy(loggedInUser);
-            vendorPayment.setUpdatedBy(loggedInUser);
-
-            return ResponseMapper.buildResponse(Responses.SUCCESS, vendorAccountDetailRepo.save(vendorPayment));
-        } catch (IllegalArgumentException e) {
-            e.printStackTrace();
-            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
-        } catch (Exception e) {
-            e.printStackTrace();
-            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
-        }
+        ValidationService.validate(loggedInUser, "loggedInUser");
+        ValidationService.validate(vendorPayment.getVendorAccountId(), "account");
+        ValidationService.validate(vendorPayment.getTransactionType(), "transaction type");
+        vendorPayment.setCreatedBy(loggedInUser);
+        vendorPayment.setUpdatedBy(loggedInUser);
+        return ResponseMapper.buildResponse(Responses.SUCCESS, vendorAccountDetailRepo.save(vendorPayment));
     }
 
     // ✅ Update a vendor account
+    @Transactional
     public Map<String, Object> updateVendorAccount(long id, VendorAccount updatedAccount, String loggedInUser) {
-        try {
-            ValidationService.validate(loggedInUser, "loggedInUser");
-            ValidationService.validate(id, "vendorAccountId");
-
-            Optional<VendorAccount> optional = vendorAccountRepository.findById(id);
-            if (!optional.isPresent()) {
-                return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Vendor account not found");
-            }
-
-            VendorAccount existing = optional.get();
-            existing.setName(updatedAccount.getName());
-            existing.setTotalAmountPaid(updatedAccount.getTotalAmountPaid());
-            existing.setTotalCreditAmount(updatedAccount.getTotalCreditAmount());
-            existing.setTotalBalanceAmount(updatedAccount.getTotalBalanceAmount());
-            existing.setTotalAmount(updatedAccount.getTotalAmount());
-            existing.setUpdatedBy(loggedInUser);
-
-            return ResponseMapper.buildResponse(Responses.SUCCESS, vendorAccountRepository.save(existing));
-        } catch (IllegalArgumentException e) {
-            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
-        } catch (Exception e) {
-            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
+        if (updatedAccount == null || (updatedAccount.getId() != 0 && updatedAccount.getId() != id)) {
+            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Vendor account id does not match");
         }
+        updatedAccount.setId(id);
+        return updateVendorAccount(updatedAccount, loggedInUser);
     }
 
     // ✅ Delete a vendor account
+    @Transactional
     public Map<String, Object> deleteVendorAccount(long id) {
-        try {
-            ValidationService.validate(id, "vendorAccountId");
-
-            if (!vendorAccountRepository.existsById(id)) {
-                return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Vendor account not found");
-            }
-
-            vendorAccountRepository.deleteById(id);
-            return ResponseMapper.buildResponse(Responses.SUCCESS, "Vendor account deleted");
-        } catch (IllegalArgumentException e) {
-            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
-        } catch (Exception e) {
-            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
-        }
+        return deleteVendorAccount(Long.valueOf(id));
     }
 }
