@@ -14,6 +14,7 @@ public class StockSummaryDTO {
     private BigDecimal quantity;
     private BigDecimal physicalQuantity;
     private BigDecimal invoicedQuantity;
+    private BigDecimal adjustedQuantity;
     private BigDecimal uninvoicedQuantity;
     private BigDecimal issuableQuantity;
     private BigDecimal reservedQuantity;
@@ -21,7 +22,14 @@ public class StockSummaryDTO {
     private BigDecimal avgRate;
     private BigDecimal averageRate;
     private BigDecimal totalValue;
+    // Legacy aliases represent the entire valued pool, not invoice-only balances.
+    @Deprecated
     private BigDecimal invoiceConfirmedAverageRate;
+    @Deprecated
     private BigDecimal invoiceConfirmedStockValue;
+    private BigDecimal confirmedOrExpenseQuantity;
+    private BigDecimal confirmedOrExpenseAllocatedValue;
+    private BigDecimal adjustedStockValue;
+    private BigDecimal valuedStockValue;
     private String physicalStockStatus;
 }

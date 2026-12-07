@@ -154,9 +154,8 @@ public class AdminProcurementReportService {
             double whVal = 0d;
             for (Stock s : stocks) {
                 double qty = bd(s.getQuantity());
-                double rate = bd(s.getAvgRate());
                 whQty += qty;
-                whVal += qty * rate;
+                whVal += bd(s.getValuedStockValue());
             }
             distinctStockRows += stocks.size();
             totalQuantity += whQty;
@@ -169,11 +168,11 @@ public class AdminProcurementReportService {
                 ReportingFactory.countCard("totalWarehouses", "Active Warehouses", warehouses.size(), "FaWarehouse", ColorHint.PRIMARY),
                 ReportingFactory.countCard("stockLines", "Stock Item Lines", distinctStockRows, "FaBoxesStacked", ColorHint.INFO),
                 ReportingFactory.countCard("totalQuantity", "Total Stock Quantity", totalQuantity, "FaCubes", ColorHint.NEUTRAL),
-                ReportingFactory.currencyCard("stockValuation", "Stock Valuation", totalValuation, "FaSackDollar", ColorHint.SUCCESS)
+                ReportingFactory.currencyCard("stockValuation", "Valued Stock (excluding uninvoiced)", totalValuation, "FaSackDollar", ColorHint.SUCCESS)
         );
 
         GroupedSummary byWarehouse = GroupedSummary.builder()
-                .key("warehouseValuation").label("Valuation by Warehouse")
+                .key("warehouseValuation").label("Valued Stock by Warehouse")
                 .total(totalValuation)
                 .items(perWarehouse)
                 .build();

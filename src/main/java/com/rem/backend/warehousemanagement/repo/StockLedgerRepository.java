@@ -31,6 +31,14 @@ public interface StockLedgerRepository extends JpaRepository<StockLedger, Long> 
           AND sl.item_id = :itemId
           AND sl.ref_type IN (:movementTypes)
           AND sl.qty_out > 0
+          AND sl.id > COALESCE((
+              SELECT MIN(confirmation.id)
+              FROM stock_ledger confirmation
+              WHERE confirmation.warehouse_id = :warehouseId
+                AND confirmation.item_id = :itemId
+                AND confirmation.ref_type = 'VENDOR_INVOICE_CONFIRMATION'
+                AND confirmation.ref_id = :invoiceId
+          ), 0)
         ORDER BY sl.id
         LIMIT 1
         FOR UPDATE
@@ -38,6 +46,7 @@ public interface StockLedgerRepository extends JpaRepository<StockLedger, Long> 
     Optional<Long> findDownstreamMovementForUpdate(
             @Param("warehouseId") Long warehouseId,
             @Param("itemId") Long itemId,
+            @Param("invoiceId") Long invoiceId,
             @Param("movementTypes") List<String> movementTypes);
 
     Page<StockLedger> findByRefTypeAndRefId(StockRefType refType, Long refId, Pageable pageable);

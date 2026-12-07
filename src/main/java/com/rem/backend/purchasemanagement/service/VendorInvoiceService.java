@@ -560,6 +560,7 @@ public class VendorInvoiceService {
                     .orElseThrow(() -> new IllegalArgumentException("Invoice warehouse stock not found"));
             if (stockLedgerRepository.findDownstreamMovementForUpdate(
                     grn.getWarehouseId(), grnItem.getItemId(),
+                    invoiceItem.getInvoiceId(),
                     downstreamTypes.stream().map(Enum::name).toList()).isPresent()) {
                 return true;
             }

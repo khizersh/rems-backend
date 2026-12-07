@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
@@ -188,18 +189,9 @@ public class StockService {
                 throw new IllegalArgumentException("Item not found or does not belong to the warehouse organization");
             }
 
-            // Journal the same valuation rate that the stock adjustment uses.
-            Stock existingStock = stockRepository
-                .findForUpdate(request.getWarehouseId(), request.getItemId())
-                .orElse(null);
-            BigDecimal amount = Boolean.TRUE.equals(request.getIncrease())
-                    ? request.getQuantity().multiply(request.getRate()).setScale(4, RoundingMode.HALF_UP)
-                    : existingStock != null
-                        ? inventoryService.getMovementValue(existingStock, request.getQuantity())
-                        : BigDecimal.ZERO;
-            Long refId = System.currentTimeMillis();
+            Long refId = UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
 
-            inventoryService.adjustStock(
+            BigDecimal amount = inventoryService.adjustStock(
                 request.getWarehouseId(),
                 request.getItemId(),
                 request.getQuantity(),
@@ -262,7 +254,7 @@ public class StockService {
                 request.getToWarehouseId(),
                 request.getItemId(),
                 request.getQuantity(),
-                System.currentTimeMillis(), // Use timestamp as refId for transfers
+                UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE,
                 request.getRemarks(),
                 loggedInUser
             );
@@ -335,15 +327,17 @@ public class StockService {
         summary.setWarehouseId(stock.getWarehouseId());
         summary.setItemId(stock.getItemId());
         itemsRepo.findById(stock.getItemId()).ifPresent(item -> summary.setItemName(item.getName()));
-        BigDecimal issuableQuantity = stock.getInvoicedQuantity().subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
-        BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(stock.getInvoicedQuantity()).max(BigDecimal.ZERO);
-        BigDecimal issuableValue = stock.getInvoicedQuantity().signum() > 0
-                ? stock.getInvoicedValue().multiply(issuableQuantity)
-                    .divide(stock.getInvoicedQuantity(), 4, java.math.RoundingMode.HALF_UP)
+        BigDecimal valuedQuantity = inventoryService.valuedQuantity(stock);
+        BigDecimal issuableQuantity = valuedQuantity.subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
+        BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(valuedQuantity).max(BigDecimal.ZERO);
+        BigDecimal issuableValue = valuedQuantity.signum() > 0
+                ? inventoryService.valuedValue(stock).multiply(issuableQuantity)
+                    .divide(valuedQuantity, 4, RoundingMode.HALF_UP)
                 : BigDecimal.ZERO;
         summary.setQuantity(stock.getQuantity());
         summary.setPhysicalQuantity(stock.getQuantity());
         summary.setInvoicedQuantity(stock.getInvoicedQuantity());
+        summary.setAdjustedQuantity(stock.getAdjustedQuantity());
         summary.setUninvoicedQuantity(uninvoicedQuantity);
         summary.setIssuableQuantity(issuableQuantity);
         summary.setReservedQuantity(stock.getReservedQuantity());
@@ -353,6 +347,10 @@ public class StockService {
         summary.setTotalValue(issuableValue);
         summary.setInvoiceConfirmedAverageRate(stock.getAvgRate());
         summary.setInvoiceConfirmedStockValue(issuableValue);
+        summary.setConfirmedOrExpenseQuantity(stock.getInvoicedQuantity());
+        summary.setConfirmedOrExpenseAllocatedValue(stock.getInvoicedValue());
+        summary.setAdjustedStockValue(stock.getAdjustedValue());
+        summary.setValuedStockValue(inventoryService.valuedValue(stock));
         summary.setPhysicalStockStatus(stock.getQuantity().signum() > 0 ? "IN_STOCK" : "OUT_OF_STOCK");
         return summary;
     }
@@ -367,6 +365,12 @@ public class StockService {
             ValidationService.validate(request.getRate(), "Adjustment rate");
             if (request.getRate().signum() <= 0) {
                 throw new IllegalArgumentException("Adjustment-in requires a positive cost valuation rate");
+            }
+            if (request.getRate().stripTrailingZeros().scale() > 4) {
+                throw new IllegalArgumentException("Adjustment rate cannot have more than four decimal places");
+            }
+            if (request.getQuantity().multiply(request.getRate()).setScale(4, RoundingMode.HALF_UP).signum() == 0) {
+                throw new IllegalArgumentException("Adjustment value must be at least 0.0001");
             }
         }
 

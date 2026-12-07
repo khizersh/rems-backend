@@ -30,6 +30,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
@@ -254,21 +255,20 @@ public class WarehouseIntegrationService {
             }
             Stock stock = stockRepository.findForUpdate(warehouseId, itemId)
                     .orElseThrow(() -> new IllegalArgumentException("No stock available for this item in the warehouse"));
-            BigDecimal issuableQuantity = stock.getInvoicedQuantity().subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
-            BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(stock.getInvoicedQuantity()).max(BigDecimal.ZERO);
+            BigDecimal valuedQuantity = inventoryService.valuedQuantity(stock);
+            BigDecimal issuableQuantity = valuedQuantity.subtract(stock.getReservedQuantity()).max(BigDecimal.ZERO);
+            BigDecimal uninvoicedQuantity = stock.getQuantity().subtract(valuedQuantity).max(BigDecimal.ZERO);
             if (quantity.compareTo(issuableQuantity) > 0) {
                 throw new IllegalArgumentException(String.format(
-                        "Only invoiced stock can be issued. Requested quantity: %s, invoiced available quantity: %s, uninvoiced physical quantity: %s.",
+                        "Only valued stock can be issued. Requested quantity: %s, available valued quantity: %s, uninvoiced physical quantity: %s.",
                         quantity.stripTrailingZeros().toPlainString(),
                         issuableQuantity.stripTrailingZeros().toPlainString(),
                         uninvoicedQuantity.stripTrailingZeros().toPlainString()));
             }
             if (stock.getAvgRate() == null || stock.getAvgRate().signum() < 0
-                    || stock.getInvoicedQuantity().signum() <= 0) {
+                    || valuedQuantity.signum() <= 0) {
                 throw new IllegalArgumentException("Warehouse stock valuation is invalid");
             }
-            BigDecimal issueAmount = inventoryService.getMovementValue(stock, quantity);
-
             Project project = null;
             if (projectId != null) {
                 if (projectId <= 0) {
@@ -278,11 +278,11 @@ public class WarehouseIntegrationService {
                         .orElseThrow(() -> new IllegalArgumentException("Project not found or does not belong to the warehouse organization"));
             }
 
-            Long refId = System.currentTimeMillis();
+            Long refId = UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
             String materialIssueRemarks = "Material issue to project " + projectId +
                                         (remarks != null ? " - " + remarks : "");
 
-            inventoryService.deductStock(
+            BigDecimal issueAmount = inventoryService.deductStock(
                 warehouseId,
                 itemId,
                 quantity,
