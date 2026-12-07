@@ -40,7 +40,9 @@ public class TransactionSummaryRepository {
 
     private static final String VENDOR_CREDIT = """
             SELECT NULL AS account_name, 'CREDIT' AS transaction_type,
-                   vp.credit_amount AS amount, vp.comments AS comments, NULL AS project_name,
+                   vp.credit_amount AS amount,
+                   COALESCE(NULLIF(TRIM(vp.comments), ''), e.comments) AS comments,
+                   COALESCE(p.name, e.project_name) AS project_name,
                    NULL AS customer_name, NULL AS unit_serial_no,
                    vp.created_by AS created_by, vp.updated_by AS updated_by,
                    vp.created_date AS created_date, vp.updated_date AS updated_date,
@@ -49,6 +51,8 @@ public class TransactionSummaryRepository {
                    NULL AS account_transaction_type, 'VENDOR_PAYMENT' AS source, vp.id AS source_id
             FROM vendor_payment vp
             JOIN vendor_account va ON va.id = vp.vendor_account_id
+            LEFT JOIN project p ON p.project_id = vp.project_id
+            LEFT JOIN expense e ON e.id = vp.expense_id AND vp.expense_id > 0
             WHERE va.organization_id = :organizationId
               AND vp.created_date >= :startDate AND vp.created_date < :endDate AND vp.credit_amount > 0
             """;
