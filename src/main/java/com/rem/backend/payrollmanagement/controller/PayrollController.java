@@ -87,7 +87,7 @@ public class PayrollController {
     }
 
     @PutMapping("/salary-slips/mark-all-paid/{organizationId}")
-    public Map<String, Object> markAllSlipsPaid(
+    public Map<String, Object> markSalarySlipPaid(
             @PathVariable Long organizationId,
             @RequestParam Integer month,
             @RequestParam Integer year,
