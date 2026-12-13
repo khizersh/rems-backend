@@ -4169,10 +4169,9 @@ public class JournalEntryService {
 
     /**
      * Journal Entry for a manual stock adjustment (physical count correction, damage, etc.).
-     * The offsetting side is booked against the Adjustment account.
      * <p>
-     * Increase: DR Stock Inventory / CR Adjustment
-     * Decrease: DR Adjustment       / CR Stock Inventory
+     * Increase: DR Stock Inventory / CR Inventory Adjustment Gain
+     * Decrease: DR Inventory Adjustment Loss / CR Stock Inventory
      *
      * @param amount valuation of the adjusted stock (quantity * rate)
      */
@@ -4204,7 +4203,8 @@ public class JournalEntryService {
                     journalUtilities.stockInventory(organizationId);
 
             ChartOfAccount adjustmentAccount =
-                    journalUtilities.adjustmentExpense(organizationId);
+                    increase ? journalUtilities.inventoryAdjustmentGain(organizationId)
+                            : journalUtilities.inventoryAdjustmentLoss(organizationId);
 
             JournalEntry journalEntry = new JournalEntry();
             journalEntry.setOrganizationId(organizationId);
@@ -4226,11 +4226,11 @@ public class JournalEntryService {
                 entries.add(buildEntry(journalEntry.getId(), stockInventory.getId(), amount, 0));
                 totalDebit += amount;
 
-                // CR Adjustment
+                // CR Inventory Adjustment Gain
                 entries.add(buildEntry(journalEntry.getId(), adjustmentAccount.getId(), 0, amount));
                 totalCredit += amount;
             } else {
-                // DR Adjustment
+                // DR Inventory Adjustment Loss
                 entries.add(buildEntry(journalEntry.getId(), adjustmentAccount.getId(), amount, 0));
                 totalDebit += amount;
 

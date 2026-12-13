@@ -327,6 +327,7 @@ public class AdminFinancialReportService {
         double bookingIncome      = codeBalance(organizationId, range, JournalUtilities.BOOKING_REVENUE);       // INC-BOOKING-001
         double cancellationIncome = codeBalance(organizationId, range, JournalUtilities.CANCELLATION_REVENUE);  // INC-CANCEL-001
         double scrapIncome        = codeBalance(organizationId, range, JournalUtilities.SCRAP_INCOME_ACCOUNT);  // INC-SCRAP-001
+        double inventoryGain      = codeBalance(organizationId, range, JournalUtilities.INVENTORY_ADJUSTMENT_GAIN);
 
         List<KpiCard> cards = List.of(
                 ReportingFactory.currencyCard("totalIncome",        "Total Income",        totalIncome,        "FaArrowTrendUp",     ColorHint.SUCCESS),
@@ -334,7 +335,8 @@ public class AdminFinancialReportService {
                 ReportingFactory.currencyCard("otherIncome",        "Other Income",        otherIncome,        "FaCirclePlus",       ColorHint.INFO),
                 ReportingFactory.currencyCard("bookingIncome",      "Booking Income",      bookingIncome,      "FaHouseCircleCheck", ColorHint.SUCCESS),
                 ReportingFactory.currencyCard("cancellationIncome", "Cancellation Income", cancellationIncome, "FaRotateLeft",       ColorHint.INFO),
-                ReportingFactory.currencyCard("scrapIncome",        "Scrap Income",        scrapIncome,        "FaRecycle",          ColorHint.NEUTRAL)
+                ReportingFactory.currencyCard("scrapIncome",        "Scrap Income",        scrapIncome,        "FaRecycle",          ColorHint.NEUTRAL),
+                ReportingFactory.currencyCard("inventoryAdjustmentGain", "Inventory Adjustment Gain", inventoryGain, "FaCirclePlus", ColorHint.INFO)
         );
 
         // Group-level breakdown: INCOME type → category → group
@@ -403,13 +405,15 @@ public class AdminFinancialReportService {
         // System-defined expense accounts that are provisioned in the COA
         double salaryExpense     = codeBalance(organizationId, range, JournalUtilities.SALARY_EXPENSE);     // EXP-SALARY-001
         double adjustmentExpense = codeBalance(organizationId, range, JournalUtilities.ADJUSTMENT_EXPENSE); // EXP-ADJUSTMENT-001
+        double inventoryLoss = codeBalance(organizationId, range, JournalUtilities.INVENTORY_ADJUSTMENT_LOSS);
 
         List<KpiCard> cards = List.of(
                 ReportingFactory.currencyCard("totalExpense",      "Total Expense",      totalExpense,      "FaReceipt",      ColorHint.DANGER),
                 ReportingFactory.currencyCard("directExpense",     "Direct Expense",     directExpense,     "FaTrowelBricks", ColorHint.WARNING),
                 ReportingFactory.currencyCard("indirectExpense",   "Indirect Expense",   indirectExpense,   "FaLayerGroup",   ColorHint.INFO),
                 ReportingFactory.currencyCard("salaryExpense",     "Salary Expense",     salaryExpense,     "FaUsers",        ColorHint.INFO),
-                ReportingFactory.currencyCard("adjustmentExpense", "Adjustment Expense", adjustmentExpense, "FaSliders",      ColorHint.NEUTRAL)
+                ReportingFactory.currencyCard("adjustmentExpense", "Adjustment Expense", adjustmentExpense, "FaSliders",      ColorHint.NEUTRAL),
+                ReportingFactory.currencyCard("inventoryAdjustmentLoss", "Inventory Adjustment Loss", inventoryLoss, "FaSliders", ColorHint.WARNING)
         );
 
         // Group-level breakdown: EXPENSE type → category → group

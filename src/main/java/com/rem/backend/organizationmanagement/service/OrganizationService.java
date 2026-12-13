@@ -1,12 +1,15 @@
 package com.rem.backend.organizationmanagement.service;
 
 import com.rem.backend.organizationmanagement.entity.Organization;
+import com.rem.backend.accountingmanagement.service.InventoryAdjustmentAccountSetup;
 import com.rem.backend.organizationmanagement.repository.OrganizationRepo;
 import com.rem.backend.utility.ResponseMapper;
 import com.rem.backend.utility.Responses;
 import com.rem.backend.utility.ValidationService;
 import lombok.AllArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import java.util.Map;
 import java.util.Optional;
@@ -16,6 +19,7 @@ import java.util.Optional;
 public class OrganizationService {
 
     private final OrganizationRepo organizationRepo;
+    private final InventoryAdjustmentAccountSetup inventoryAdjustmentAccountSetup;
 
     public Map<String, Object> getOrganizationById(long id) {
         try {
@@ -36,17 +40,24 @@ public class OrganizationService {
     }
 
 
+    @Transactional
     public Map<String, Object> createOrganization(Organization organization, String loggedInUser) {
         try {
             ValidationService.validate(organization.getName(), "name");
             ValidationService.validate(organization.getAddress(), "address");
+            if (organization.getOrganizationId() != 0) {
+                throw new IllegalArgumentException("Organization ID must not be supplied when creating an organization");
+            }
             organization.setCreatedBy(loggedInUser);
             organization.setUpdatedBy(loggedInUser);
             Organization organizationSaved = organizationRepo.save(organization);
+            inventoryAdjustmentAccountSetup.createForNewOrganization(organizationSaved);
             return ResponseMapper.buildResponse(Responses.SUCCESS, organizationSaved);
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }

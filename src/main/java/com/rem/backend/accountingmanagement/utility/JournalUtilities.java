@@ -76,6 +76,8 @@ public class JournalUtilities {
     public static final String UNDEPOSITED_FUNDS = "AST-UNDEP-001";
     public static final String GRN_CLEARING = "AST-GRN-CLR-001";
     public static final String ADJUSTMENT_EXPENSE = "EXP-ADJUSTMENT-001";
+    public static final String INVENTORY_ADJUSTMENT_GAIN = "INC-INV-ADJ-001";
+    public static final String INVENTORY_ADJUSTMENT_LOSS = "EXP-INV-ADJ-001";
     public static final String SCRAP_INCOME_ACCOUNT = "INC-SCRAP-001";
 
 
@@ -182,6 +184,29 @@ public class JournalUtilities {
 
     public ChartOfAccount adjustmentExpense(Long orgId) {
         return getByCode(orgId, ADJUSTMENT_EXPENSE);
+    }
+
+    public ChartOfAccount inventoryAdjustmentGain(Long orgId) {
+        return inventoryAdjustmentAccount(orgId, INVENTORY_ADJUSTMENT_GAIN, "INCOME");
+    }
+
+    public ChartOfAccount inventoryAdjustmentLoss(Long orgId) {
+        return inventoryAdjustmentAccount(orgId, INVENTORY_ADJUSTMENT_LOSS, "EXPENSE");
+    }
+
+    private ChartOfAccount inventoryAdjustmentAccount(Long orgId, String code, String expectedType) {
+        ChartOfAccount account = getByCode(orgId, code);
+        if (!account.isSystemGenerated() || account.getAccountGroup() == null
+                || account.getAccountGroup().getOrganization() == null
+                || account.getAccountGroup().getOrganization().getOrganizationId() != orgId
+                || account.getAccountGroup().getAccountCategory() == null
+                || account.getAccountGroup().getAccountCategory().getOrganization() == null
+                || account.getAccountGroup().getAccountCategory().getOrganization().getOrganizationId() != orgId
+                || account.getAccountGroup().getAccountCategory().getAccountType() == null
+                || !expectedType.equalsIgnoreCase(account.getAccountGroup().getAccountCategory().getAccountType().getName())) {
+            throw new IllegalStateException("Invalid system account hierarchy for " + code);
+        }
+        return account;
     }
 
     public ChartOfAccount miscellaneousExpense(Long orgId) {

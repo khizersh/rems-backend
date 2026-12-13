@@ -202,7 +202,7 @@ public class StockService {
                 loggedInUser
             );
 
-            // Book the inventory adjustment against the Adjustment account
+            // Book the inventory adjustment against inventory gain or loss.
             journalEntryService.createJournalEntryForStockAdjustment(
                 warehouse.getOrganizationId(),
                 request.getWarehouseId(),
