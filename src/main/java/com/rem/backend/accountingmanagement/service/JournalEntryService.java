@@ -44,6 +44,8 @@ import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.math.BigDecimal;
@@ -62,6 +64,63 @@ public class JournalEntryService {
     private final GrnRepo grnRepo;
     private final GrnItemsRepo grnItemsRepo;
     private final PurchaseOrderItemRepo purchaseOrderItemRepo;
+
+    private JournalEntry saveJournalHeader(JournalEntry header) {
+        JournalEntry saved = journalEntryRepository.save(header);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void beforeCommit(boolean readOnly) {
+                if (saved.getStatus() == JournalEntryStatus.POSTED) {
+                    validatePostedJournal(saved);
+                }
+            }
+            });
+        }
+        return saved;
+    }
+
+    private void validatePostedJournal(JournalEntry journal) {
+        if (journal.getOrganizationId() <= 0) {
+            throw new IllegalStateException("Posted journal must belong to an organization");
+        }
+        List<JournalDetailEntry> details = journalDetailEntryRepository.findAllByJournalEntryId(journal.getId());
+        if (details.size() < 2) {
+            throw new IllegalStateException("Posted journal must contain at least two details: " + journal.getId());
+        }
+        BigDecimal debit = BigDecimal.ZERO;
+        BigDecimal credit = BigDecimal.ZERO;
+        for (JournalDetailEntry detail : details) {
+            double lineDebit = detail.getDebitAmount();
+            double lineCredit = detail.getCreditAmount();
+            if (!Double.isFinite(lineDebit) || !Double.isFinite(lineCredit)
+                    || lineDebit < 0 || lineCredit < 0
+                    || (lineDebit > 0) == (lineCredit > 0)) {
+                throw new IllegalStateException("Invalid detail in journal " + journal.getId());
+            }
+            ChartOfAccount account = chartOfAccountRepository.findById(detail.getChartOfAccountId())
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Journal account not found: " + detail.getChartOfAccountId()));
+            AccountGroup group = account.getAccountGroup();
+            if (account.getStatus() != AccountStatus.ACTIVE || account.getOrganization() == null
+                    || account.getOrganization().getOrganizationId() != journal.getOrganizationId()
+                    || group == null || group.getOrganization() == null
+                    || group.getOrganization().getOrganizationId() != journal.getOrganizationId()
+                    || group.getAccountCategory() == null
+                    || group.getAccountCategory().getOrganization() == null
+                    || group.getAccountCategory().getOrganization().getOrganizationId() != journal.getOrganizationId()
+                    || group.getAccountCategory().getAccountType() == null) {
+                throw new IllegalStateException("Journal account and hierarchy must be active and belong to the organization: "
+                        + detail.getChartOfAccountId());
+            }
+            debit = debit.add(BigDecimal.valueOf(lineDebit));
+            credit = credit.add(BigDecimal.valueOf(lineCredit));
+        }
+        if (debit.compareTo(credit) != 0) {
+            throw new IllegalStateException("Journal is not balanced: " + journal.getId()
+                    + ", debit " + debit + ", credit " + credit);
+        }
+    }
 
     @Transactional
     public void createJournalEntryForProjectCost(ProjectCost cost, String loggedInUser) {
@@ -139,20 +198,13 @@ public class JournalEntryService {
         if (originals.isEmpty()) {
             throw new IllegalStateException("Original project cost journal was not found.");
         }
-        JournalEntry original = originals.get(0);
-        JournalEntry reversal = projectCostJournalHeader(cost, "PROJECT_COST_REVERSAL", cost.getId(),
-                null, loggedInUser, "Reversal of project cost #" + cost.getId());
-        List<JournalDetailEntry> reversedDetails = new ArrayList<>();
-        for (JournalDetailEntry originalDetail : journalDetailEntryRepository.findAllByJournalEntryId(original.getId())) {
-            BigDecimal debit = BigDecimal.valueOf(originalDetail.getCreditAmount()).setScale(2);
-            BigDecimal credit = BigDecimal.valueOf(originalDetail.getDebitAmount()).setScale(2);
-            addProjectCostDetail(reversedDetails, reversal, originalDetail.getChartOfAccountId(), debit, credit,
-                    "Reversal of project cost journal");
+        if (!journalEntryRepository.findAllByOrganizationIdAndReferenceTypeAndAdditionalReferenceId(
+                cost.getOrganizationId(), "PROJECT_COST_REVERSAL", cost.getId()).isEmpty()) {
+            throw new IllegalStateException("Project cost journal has already been reversed.");
         }
-        BigDecimal total = reversedDetails.stream()
-                .map(detail -> BigDecimal.valueOf(detail.getDebitAmount()))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        saveProjectCostJournalDetails(reversal, reversedDetails, total);
+        JournalEntry original = originals.get(0);
+        reversePostedJournal(original.getId(), cost.getOrganizationId(), "PROJECT_COST_REVERSAL",
+                "Reversal of project cost #" + cost.getId(), loggedInUser);
     }
 
     private JournalEntry projectCostJournalHeader(
@@ -169,7 +221,7 @@ public class JournalEntryService {
         header.setCreatedDate(LocalDateTime.now());
         header.setStatus(JournalEntryStatus.POSTED);
         header.setCreatedBy(loggedInUser);
-        return journalEntryRepository.save(header);
+        return saveJournalHeader(header);
     }
 
     private void addProjectCostDetail(
@@ -229,7 +281,7 @@ public class JournalEntryService {
                 cleared ? "EXPENSE_CHEQUE_PAYMENT" : "EXPENSE");
         journalEntry.setDescription(cleared ? "PDC Clearing: Vendor# = " + expense.getVendorName()
                 : "Expense: " + expense.getExpenseTitle());
-        journalEntry = journalEntryRepository.save(journalEntry);
+        journalEntry = saveJournalHeader(journalEntry);
         validateAndSave(List.of(
                 buildEntry(journalEntry.getId(), debitAccount.getId(), amount, 0),
                 buildEntry(journalEntry.getId(), creditAccount.getId(), 0, amount)), amount, amount);
@@ -282,7 +334,7 @@ public class JournalEntryService {
         JournalEntry journalEntry = expenseJournalHeader(expense, organizationAccount, loggedInUser, referenceType);
         journalEntry.setDescription(("EXPENSE_UPDATE".equals(referenceType) ? "Updated expense: " : "Expense: ")
                 + expense.getExpenseTitle());
-        journalEntry = journalEntryRepository.save(journalEntry);
+        journalEntry = saveJournalHeader(journalEntry);
 
         List<JournalDetailEntry> entries = new ArrayList<>();
         entries.add(buildEntry(journalEntry.getId(), expenseAccount.getId(), totalAmount, 0));
@@ -315,47 +367,15 @@ public class JournalEntryService {
                         || "EXPENSE_UPDATE".equals(entry.getReferenceType()))
                 .filter(entry -> entry.getStatus() == JournalEntryStatus.POSTED)
                 .filter(entry -> !reversedIds.contains(entry.getId()))
+                .filter(entry -> entry.getReversedByJournalId() == null)
                 .toList();
 
         for (JournalEntry source : activeEntries) {
-            List<JournalDetailEntry> sourceDetails =
-                    journalDetailEntryRepository.findAllByJournalEntryId(source.getId());
-            if (sourceDetails.isEmpty()) {
-                throw new IllegalStateException(
-                        "Expense journal entry has no journal details: " + source.getId());
-            }
-
-            JournalEntry reversal = new JournalEntry();
-            reversal.setOrganizationId(source.getOrganizationId());
-            reversal.setCreatedDate(LocalDateTime.now());
-            reversal.setReferenceType("EXPENSE_UPDATE_REVERSAL");
+            JournalEntry reversal = reversePostedJournal(source.getId(), expense.getOrganizationId(),
+                    "EXPENSE_UPDATE_REVERSAL",
+                    "Reversal of expense journal entry " + source.getId()
+                            + " for expense ID: " + expense.getId(), loggedInUser);
             reversal.setAdditionalReferenceId(source.getId());
-            reversal.setExpenseId(expense.getId());
-            reversal.setOrganizationAccountId(source.getOrganizationAccountId());
-            reversal.setVendorId(source.getVendorId());
-            reversal.setProjectId(source.getProjectId());
-            reversal.setUnitId(source.getUnitId());
-            reversal.setDescription("Reversal of expense journal entry " + source.getId()
-                    + " for expense ID: " + expense.getId());
-            reversal.setStatus(JournalEntryStatus.POSTED);
-            reversal.setCreatedBy(loggedInUser);
-            reversal = journalEntryRepository.save(reversal);
-
-            List<JournalDetailEntry> reversalDetails = new ArrayList<>();
-            double totalDebit = 0;
-            double totalCredit = 0;
-            for (JournalDetailEntry sourceDetail : sourceDetails) {
-                JournalDetailEntry reversalDetail = buildEntry(
-                        reversal.getId(),
-                        sourceDetail.getChartOfAccountId(),
-                        sourceDetail.getCreditAmount(),
-                        sourceDetail.getDebitAmount());
-                reversalDetail.setDescription("Reversal of expense journal entry " + source.getId());
-                reversalDetails.add(reversalDetail);
-                totalDebit += sourceDetail.getCreditAmount();
-                totalCredit += sourceDetail.getDebitAmount();
-            }
-            validateAndSave(reversalDetails, totalDebit, totalCredit);
         }
     }
 
@@ -392,7 +412,7 @@ public class JournalEntryService {
                     " - Paying debt to " + expense.getVendorName());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Expense Payment, Expense ID: {}",
                     journalEntry.getId(), expense.getId());
@@ -466,7 +486,7 @@ public class JournalEntryService {
                     " - Paying " + vendorAccount.getName());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Vendor Payment, Vendor ID: {}",
                     journalEntry.getId(), vendorAccount.getId());
@@ -552,7 +572,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Booking ID: {}",
                     journalEntry.getId(), booking.getId());
@@ -677,7 +697,7 @@ public class JournalEntryService {
                     + booking.getId() + " | Outstanding amount: " + outstandingAmount);
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
             JournalDetailEntry debitReceivable = new JournalDetailEntry();
@@ -758,6 +778,20 @@ public class JournalEntryService {
             Long bookingId,
             String loggedInUser
     ) {
+        createJournalEntryForCustomerPayment(customerAccount, customerPayment, organizationAccountDetails,
+                unitId, bookingId, loggedInUser, customerPayment.getPaidDate());
+    }
+
+    @Transactional
+    public void createJournalEntryForCustomerPayment(
+            CustomerAccount customerAccount,
+            CustomerPayment customerPayment,
+            List<OrganizationAccountDetail> organizationAccountDetails,
+            Long unitId,
+            Long bookingId,
+            String loggedInUser,
+            LocalDateTime journalDate
+    ) {
 
         try {
 
@@ -778,7 +812,7 @@ public class JournalEntryService {
 
                 JournalEntry journalEntry = new JournalEntry();
                 journalEntry.setOrganizationId(organizationId);
-                journalEntry.setCreatedDate(customerPayment.getPaidDate());
+                journalEntry.setCreatedDate(journalDate);
                 journalEntry.setReferenceType(TransactionCategory.CUSTOMER_PAYMENT.name());
                 journalEntry.setAdditionalReferenceId(customerPayment.getId());
                 journalEntry.setOrganizationAccountId(0L);
@@ -788,7 +822,7 @@ public class JournalEntryService {
                 journalEntry.setDescription("Customer payment received (no bank account). Payment ID: " + customerPayment.getId());
                 journalEntry.setStatus(JournalEntryStatus.POSTED);
                 journalEntry.setCreatedBy(loggedInUser);
-                journalEntry = journalEntryRepository.save(journalEntry);
+                journalEntry = saveJournalHeader(journalEntry);
 
                 // Debit: Undeposited Funds / Suspense
                 ChartOfAccount undepositedAccount = journalUtilities.undepositedFunds(organizationId);
@@ -825,7 +859,7 @@ public class JournalEntryService {
 
             JournalEntry journalEntry = new JournalEntry();
             journalEntry.setOrganizationId(organizationId);
-            journalEntry.setCreatedDate(customerPayment.getPaidDate());
+            journalEntry.setCreatedDate(journalDate);
             journalEntry.setReferenceType(TransactionCategory.CUSTOMER_PAYMENT.name());
             journalEntry.setAdditionalReferenceId(customerPayment.getId());
             journalEntry.setOrganizationAccountId(firstDetail.getOrganizationAcctId());
@@ -836,7 +870,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Customer payment received. Payment ID: " + customerPayment.getId());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Journal Entry created: {}", journalEntry.getId());
 
@@ -991,7 +1025,9 @@ public class JournalEntryService {
      */
 
             JournalEntry journalEntry = new JournalEntry();
+            journalEntry.setOrganizationId(organizationId);
             journalEntry.setReferenceType(organizationAccountDetail.getTransactionCategory().name());
+            journalEntry.setAdditionalReferenceId(organizationAccountDetail.getId());
             journalEntry.setOrganizationAccountId(organizationAccountDetail.getOrganizationAcctId());
             journalEntry.setDescription(
                     "Adjustment in Account#: "
@@ -1006,7 +1042,7 @@ public class JournalEntryService {
             journalEntry.setUnitId(0L);
             journalEntry.setCustomerId(organizationAccountDetail.getCustomerId());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
-            journalEntryRepository.save(journalEntry);
+            saveJournalHeader(journalEntry);
 
 
 
@@ -1107,7 +1143,7 @@ public class JournalEntryService {
             );
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -1186,7 +1222,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -1312,7 +1348,7 @@ public class JournalEntryService {
         journalEntry.setStatus(JournalEntryStatus.POSTED);
         journalEntry.setCreatedBy(loggedInUser);
 
-        journalEntry = journalEntryRepository.save(journalEntry);
+        journalEntry = saveJournalHeader(journalEntry);
 
         List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -1355,7 +1391,7 @@ public class JournalEntryService {
 
         journalEntry.setCreatedBy(loggedInUser);
 
-        journalEntryRepository.save(journalEntry);
+        saveJournalHeader(journalEntry);
 
 
         JournalDetailEntry creditEntry = new JournalDetailEntry();
@@ -1427,7 +1463,7 @@ public class JournalEntryService {
                             + " | A/C: " + organizationAccount.getAccountNo());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -1517,7 +1553,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -1613,7 +1649,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Payment posted to bank account. Payment ID: " + customerPayment.getId());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Payment Posting, Payment ID: {}",
                     journalEntry.getId(), customerPayment.getId());
@@ -1723,7 +1759,7 @@ public class JournalEntryService {
                     " | Old: " + oldPaymentAmount + " | New: " + newPaymentAmount);
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Vendor Payment Update, Vendor ID: {}",
                     journalEntry.getId(), vendorAccount.getId());
@@ -1816,7 +1852,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Project acquisition: " + project.getName() + " - Purchase cost: " + project.getTotalAmount());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for Project Acquisition, Project ID: {}", journalEntry.getId(), project.getProjectId());
 
@@ -1890,7 +1926,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Opening project balance: " + project.getName());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
             entries.add(buildEntry(journalEntry.getId(), constructionInventory.getId(), amount, 0));
@@ -1937,7 +1973,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Property purchase created. Purchase ID: " + purchase.getId());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             // DR Inventory
             entries.add(buildEntry(journalEntry.getId(), inventoryAccount.getId(), purchase.getTotalAmount(), 0));
@@ -1996,7 +2032,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Property payment against Purchase ID: " + purchase.getId() + " | Payment ID: " + payment.getId());
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             // DR Seller Payable
             entries.add(buildEntry(journalEntry.getId(), sellerPayable.getId(), payment.getAmount(), 0));
@@ -2053,7 +2089,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created Journal Entry ID: {} for GRN ID: {}", journalEntry.getId(), grn.getId());
 
@@ -2188,7 +2224,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created GRN Update Journal Entry ID: {} for GRN ID: {}",
                     journalEntry.getId(), updatedGrn.getId());
@@ -2361,7 +2397,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             log.info("Created GRN Cancel Journal Entry ID: {} for GRN ID: {}",
                     journalEntry.getId(), grn.getId());
@@ -2493,7 +2529,7 @@ public class JournalEntryService {
             journalEntry.setDescription("Property assignment to project. Project ID: " + projectId + " | Property Purchase ID: " + propertyPurchaseId);
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             // DR Projects-Inventory (asset increase)
             entries.add(buildEntry(journalEntry.getId(), projectsInventoryAccount.getId(), amount, 0));
@@ -2560,7 +2596,7 @@ public class JournalEntryService {
 //            journalEntry.setStatus(JournalEntryStatus.POSTED);
 //            journalEntry.setCreatedBy(loggedInUser);
 //
-//            journalEntry = journalEntryRepository.save(journalEntry);
+//            journalEntry = saveJournalHeader(journalEntry);
 //
 //            log.info("Created Journal Entry ID: {} for Vendor Invoice ID: {}",
 //                    journalEntry.getId(), invoice.getId());
@@ -2870,7 +2906,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> detailEntries =
                     new ArrayList<>();
@@ -3083,7 +3119,7 @@ public class JournalEntryService {
 //            journalEntry.setStatus(JournalEntryStatus.POSTED);
 //            journalEntry.setCreatedBy(loggedInUser);
 //
-//            journalEntry = journalEntryRepository.save(journalEntry);
+//            journalEntry = saveJournalHeader(journalEntry);
 //
 //            log.info("Created Vendor Invoice Update Journal Entry ID: {} for Invoice ID: {}",
 //                    journalEntry.getId(), invoice.getId());
@@ -3442,7 +3478,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> detailEntries =
                     new ArrayList<>();
@@ -3631,7 +3667,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -3696,7 +3732,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -3756,7 +3792,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -3810,7 +3846,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -3886,7 +3922,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -3984,7 +4020,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -4075,7 +4111,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -4150,7 +4186,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -4217,7 +4253,7 @@ public class JournalEntryService {
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
 
-            journalEntry = journalEntryRepository.save(journalEntry);
+            journalEntry = saveJournalHeader(journalEntry);
 
             List<JournalDetailEntry> entries = new ArrayList<>();
 
@@ -4257,6 +4293,16 @@ public class JournalEntryService {
             CustomerPayment customerPayment,
             String loggedInUser
     ) {
+        reverseJournalEntriesForCustomerPayment(customerAccount, customerPayment, loggedInUser, LocalDateTime.now());
+    }
+
+    @Transactional
+    public void reverseJournalEntriesForCustomerPayment(
+            CustomerAccount customerAccount,
+            CustomerPayment customerPayment,
+            String loggedInUser,
+            LocalDateTime journalDate
+    ) {
         long organizationId = customerAccount.getCustomer().getOrganizationId();
         List<JournalEntry> sourceEntries = new ArrayList<>();
         for (String referenceType : List.of(
@@ -4272,6 +4318,7 @@ public class JournalEntryService {
 
         List<JournalEntry> activeEntries = sourceEntries.stream()
                 .filter(entry -> entry.getStatus() == JournalEntryStatus.POSTED)
+                .filter(entry -> entry.getReversedByJournalId() == null)
                 .distinct()
                 .toList();
         if (activeEntries.isEmpty()) {
@@ -4279,47 +4326,103 @@ public class JournalEntryService {
         }
 
         for (JournalEntry source : activeEntries) {
-            List<JournalDetailEntry> sourceDetails =
-                    journalDetailEntryRepository.findAllByJournalEntryId(source.getId());
-            if (sourceDetails.isEmpty()) {
-                throw new IllegalStateException("Accounting entry has no journal details: " + source.getId());
-            }
-
-            JournalEntry reversal = new JournalEntry();
-            reversal.setOrganizationId(source.getOrganizationId());
-            reversal.setCreatedDate(LocalDateTime.now());
-            reversal.setReferenceType("CUSTOMER_PAYMENT_REVERSAL");
+            JournalEntry reversal = reversePostedJournal(source.getId(), organizationId, "CUSTOMER_PAYMENT_REVERSAL",
+                    "Reversal of journal entry " + source.getId()
+                            + " for customer payment ID: " + customerPayment.getId(), loggedInUser, journalDate);
             reversal.setAdditionalReferenceId(customerPayment.getId());
-            reversal.setProjectId(source.getProjectId());
-            reversal.setUnitId(source.getUnitId());
-            reversal.setCustomerId(source.getCustomerId());
-            reversal.setOrganizationAccountId(source.getOrganizationAccountId());
-            reversal.setBookingId(source.getBookingId());
-            reversal.setDescription("Reversal of journal entry " + source.getId()
-                    + " for customer payment ID: " + customerPayment.getId());
-            reversal.setStatus(JournalEntryStatus.POSTED);
-            reversal.setCreatedBy(loggedInUser);
-            reversal = journalEntryRepository.save(reversal);
-
-            List<JournalDetailEntry> reversedDetails = new ArrayList<>();
-            double totalDebit = 0;
-            double totalCredit = 0;
-            for (JournalDetailEntry sourceDetail : sourceDetails) {
-                JournalDetailEntry reversedDetail = buildEntry(
-                        reversal.getId(),
-                        sourceDetail.getChartOfAccountId(),
-                        sourceDetail.getCreditAmount(),
-                        sourceDetail.getDebitAmount());
-                reversedDetail.setDescription("Reversal of journal entry " + source.getId());
-                reversedDetails.add(reversedDetail);
-                totalDebit += sourceDetail.getCreditAmount();
-                totalCredit += sourceDetail.getDebitAmount();
-            }
-            validateAndSave(reversedDetails, totalDebit, totalCredit);
-
-            source.setStatus(JournalEntryStatus.CANCELLED);
         }
-        journalEntryRepository.saveAll(activeEntries);
+    }
+
+    @Transactional
+    public JournalEntry reversePostedJournal(long originalJournalId, long organizationId,
+                                             String referenceType, String description, String loggedInUser) {
+        return reversePostedJournal(originalJournalId, organizationId, referenceType, description,
+                loggedInUser, LocalDateTime.now());
+    }
+
+    private JournalEntry reversePostedJournal(long originalJournalId, long organizationId,
+                                              String referenceType, String description, String loggedInUser,
+                                              LocalDateTime journalDate) {
+        JournalEntry source = journalEntryRepository.findByIdForUpdate(originalJournalId)
+                .orElseThrow(() -> new IllegalArgumentException("Journal entry not found: " + originalJournalId));
+        if (source.getOrganizationId() != organizationId) {
+            throw new IllegalArgumentException("Journal entry belongs to a different organization");
+        }
+        if (source.getStatus() != JournalEntryStatus.POSTED) {
+            throw new IllegalArgumentException("Only posted journals can be reversed");
+        }
+        if (source.getReversedByJournalId() != null
+                || journalEntryRepository.existsByReversedByJournalId(source.getId())
+                || (source.getReferenceType() != null
+                    && source.getReferenceType().toUpperCase(Locale.ROOT).contains("REVERSAL"))) {
+            throw new IllegalArgumentException("Journal has already been reversed or is itself a reversal");
+        }
+        if (referenceType == null || referenceType.isBlank() || loggedInUser == null || loggedInUser.isBlank()) {
+            throw new IllegalArgumentException("Reversal reference type and user are required");
+        }
+
+        List<JournalDetailEntry> sourceDetails =
+                journalDetailEntryRepository.findAllByJournalEntryId(source.getId());
+        if (sourceDetails.size() < 2) {
+            throw new IllegalStateException("Journal must have at least two details: " + source.getId());
+        }
+        BigDecimal debit = BigDecimal.ZERO;
+        BigDecimal credit = BigDecimal.ZERO;
+        for (JournalDetailEntry detail : sourceDetails) {
+            double lineDebit = detail.getDebitAmount();
+            double lineCredit = detail.getCreditAmount();
+            if (!Double.isFinite(lineDebit) || !Double.isFinite(lineCredit)
+                    || lineDebit < 0 || lineCredit < 0
+                    || (lineDebit > 0) == (lineCredit > 0)) {
+                throw new IllegalStateException("Invalid journal detail: " + detail.getId());
+            }
+            ChartOfAccount account = chartOfAccountRepository.findById(detail.getChartOfAccountId())
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Journal account not found: " + detail.getChartOfAccountId()));
+            if (account.getOrganization() == null
+                    || account.getOrganization().getOrganizationId() != organizationId
+                    || account.getStatus() != AccountStatus.ACTIVE) {
+                throw new IllegalStateException("Journal account must be active and belong to the organization: "
+                        + detail.getChartOfAccountId());
+            }
+            debit = debit.add(BigDecimal.valueOf(lineDebit));
+            credit = credit.add(BigDecimal.valueOf(lineCredit));
+        }
+        if (debit.compareTo(credit) != 0) {
+            throw new IllegalStateException("Cannot reverse unbalanced journal: " + source.getId());
+        }
+
+        JournalEntry reversal = new JournalEntry();
+        reversal.setOrganizationId(organizationId);
+        reversal.setCreatedDate(Objects.requireNonNull(journalDate, "Reversal date is required"));
+        reversal.setReferenceType(referenceType);
+        reversal.setAdditionalReferenceId(source.getAdditionalReferenceId());
+        reversal.setProjectId(source.getProjectId());
+        reversal.setUnitId(source.getUnitId());
+        reversal.setCustomerId(source.getCustomerId());
+        reversal.setVendorId(source.getVendorId());
+        reversal.setOrganizationAccountId(source.getOrganizationAccountId());
+        reversal.setExpenseId(source.getExpenseId());
+        reversal.setBookingId(source.getBookingId());
+        reversal.setEmployeeId(source.getEmployeeId());
+        reversal.setDescription(description);
+        reversal.setStatus(JournalEntryStatus.POSTED);
+        reversal.setCreatedBy(loggedInUser);
+        reversal = saveJournalHeader(reversal);
+
+        if (journalEntryRepository.markReversedIfUnreversed(source.getId(), reversal.getId(), organizationId) != 1) {
+            throw new IllegalStateException("Journal has already been reversed: " + source.getId());
+        }
+        source.setReversedByJournalId(reversal.getId());
+        List<JournalDetailEntry> reversedDetails = new ArrayList<>();
+        for (JournalDetailEntry detail : sourceDetails) {
+            JournalDetailEntry reversedDetail = buildEntry(reversal.getId(), detail.getChartOfAccountId(),
+                    detail.getCreditAmount(), detail.getDebitAmount());
+            reversedDetail.setDescription("Reversal of journal entry " + source.getId());
+            reversedDetails.add(reversedDetail);
+        }
+        validateAndSave(reversedDetails, credit.doubleValue(), debit.doubleValue());
+        return reversal;
     }
 
 }

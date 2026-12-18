@@ -29,6 +29,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -171,10 +172,27 @@ public class CustomerPaymentService {
     @Transactional
     public Map<String, Object> updateCustomerPayment(CustomerPayment customerPayment, String loggedInUser) {
         try {
-            ValidationService.validate(customerPayment.getId(), "customerPayment");
             ValidationService.validate(customerPayment.getCustomerAccountId(), "customer account");
-            ValidationService.validate(customerPayment.getOrganizationAccountDetails(), "receiving account");
-            Optional<CustomerAccount> customerAccountOp = customerAccountRepo.findById(customerPayment.getCustomerAccountId());
+            List<OrganizationAccountDetail> receivingDetails = customerPayment.getOrganizationAccountDetails();
+            if (receivingDetails == null) {
+                receivingDetails = Collections.emptyList();
+            }
+
+            CustomerPayment existingPayment;
+            boolean newPayment = customerPayment.getId() <= 0;
+            if (newPayment) {
+                existingPayment = new CustomerPayment();
+                existingPayment.setCustomerAccountId(customerPayment.getCustomerAccountId());
+                existingPayment.setCreatedBy(loggedInUser);
+            } else {
+                existingPayment = customerPaymentRepo.findByIdForUpdate(customerPayment.getId())
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid Payment"));
+                if (existingPayment.getCustomerAccountId() != customerPayment.getCustomerAccountId()
+                        || existingPayment.getPaymentStatus() == PAID) {
+                    throw new IllegalArgumentException("Payment is already received or belongs to another customer account");
+                }
+            }
+            Optional<CustomerAccount> customerAccountOp = customerAccountRepo.findByIdForUpdate(customerPayment.getCustomerAccountId());
 
             if (customerAccountOp.isEmpty())
                 throw new IllegalArgumentException("Invalid Account!");
@@ -190,38 +208,64 @@ public class CustomerPaymentService {
                     customerPayment.getCustomerPaymentDetails().size() == 0)
                 throw new IllegalArgumentException("Invalid Payment");
 
+            List<CustomerPaymentDetail> paymentDetails = customerPayment.getCustomerPaymentDetails();
+            if (paymentDetails.stream().anyMatch(detail -> detail == null
+                    || !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)) {
+                throw new IllegalArgumentException("Payment detail amounts must be greater than zero");
+            }
+            if (receivingDetails.stream().anyMatch(detail -> detail == null
+                    || detail.getOrganizationAcctId() <= 0
+                    || !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)) {
+                throw new IllegalArgumentException("Receiving account amounts must be greater than zero");
+            }
 
             Double totalReceivedAmount = customerAccount.getTotalBalanceAmount();
 
-            double currentPaidAmount = customerPayment.getCustomerPaymentDetails().stream().mapToDouble(p -> p.getAmount()).sum();
+            double currentPaidAmount = paymentDetails.stream()
+                    .map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
 
 
             if (totalReceivedAmount < currentPaidAmount)
                 throw new IllegalArgumentException("Invalid Amount!");
+            if (!newPayment) {
+                double remainingForPayment = existingPayment.getRemainingAmount() > 0
+                        ? existingPayment.getRemainingAmount()
+                        : existingPayment.getAmount() - existingPayment.getReceivedAmount();
+                if (remainingForPayment <= 0 || remainingForPayment < currentPaidAmount) {
+                    throw new IllegalArgumentException("Payment amount exceeds the remaining installment amount");
+                }
+            }
 
-            customerPayment.setSerialNo(0);
+            double receivingAccountAmount = receivingDetails.stream()
+                    .map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
 
-            double receivingAccountAmount = customerPayment.getOrganizationAccountDetails().stream().
-                    mapToDouble(OrganizationAccountDetail::getAmount).sum();
+            existingPayment.setSerialNo(customerPayment.getSerialNo());
+            existingPayment.setPaymentType(paymentDetails.size() == 1
+                    ? paymentDetails.get(0).getPaymentType() : PaymentType.CUSTOM);
+            existingPayment.setPaymentAddedToAccount(!receivingDetails.isEmpty());
 
-            if (customerPayment.getCustomerPaymentDetails().size() > 0)
-                customerPayment.setPaymentType(PaymentType.CUSTOM);
+            if (newPayment) {
+                existingPayment.setAmount(currentPaidAmount);
+                existingPayment.setReceivedAmount(currentPaidAmount);
+                existingPayment.setRemainingAmount(0);
+                existingPayment.setPaymentStatus(PAID);
+            } else {
+                double previousReceived = existingPayment.getReceivedAmount();
+                double received = previousReceived + currentPaidAmount;
+                double remaining = Math.max(0, existingPayment.getAmount() - received);
+                existingPayment.setReceivedAmount(received);
+                existingPayment.setRemainingAmount(remaining);
+                existingPayment.setPaymentStatus(remaining == 0 ? PAID : PaymentStatus.PENDING);
+            }
 
-            if (customerPayment.getCustomerPaymentDetails().size() == 1)
-                customerPayment.setPaymentType(customerPayment.getCustomerPaymentDetails().get(0).getPaymentType());
-
-            customerPayment.setPaymentStatus(PAID);
-            customerPayment.setCustomerAccountId(customerPayment.getCustomerAccountId());
-
-
-            if (receivingAccountAmount > 0)
-                customerPayment.setPaymentAddedToAccount(true);
-
-            customerPayment.setAmount(currentPaidAmount);
-            customerPayment.setAmount(currentPaidAmount);
-            customerPayment.setCreatedBy(loggedInUser);
-            customerPayment.setUpdatedBy(loggedInUser);
-            customerPayment = customerPaymentRepo.save(customerPayment);
+            existingPayment.setPaidDate(customerPayment.getPaidDate() != null
+                    ? customerPayment.getPaidDate() : LocalDateTime.now());
+            existingPayment.setUpdatedBy(loggedInUser);
+            customerPayment = customerPaymentRepo.save(existingPayment);
+            customerPayment.setCustomerPaymentDetails(paymentDetails);
+            customerPayment.setOrganizationAccountDetails(receivingDetails);
 
 
             if (customerPayment.getCustomerPaymentDetails().size() > 0) {
@@ -285,8 +329,10 @@ public class CustomerPaymentService {
                     organizationAccountDetail.setCustomerId(customerAccountOptional.get().getCustomer().getCustomerId());
                     organizationAccountDetail.setCustomerAccountId(customerAccountOptional.get().getId());
                     organizationAccountDetail.setCustomerPaymentId(customerPayment.getId());
+                    organizationAccountDetail.setTransactionType(TransactionType.DEBIT);
                     organizationAccountDetail.setComments("Paid By " + customerName + " for Unit # " + unitSerial + " of " + projectName);
-                    organizationAccountService.addOrgAcctDetail(organizationAccountDetail, loggedInUser);
+                    addReceivingAccountDetail(organizationAccountDetail,
+                            customerAccount.getCustomer().getOrganizationId(), loggedInUser);
 
                 }
             }
@@ -323,7 +369,13 @@ public class CustomerPaymentService {
         try {
             ValidationService.validate(customerPaymentRequest.getId(), "customer payment");
             ValidationService.validate(customerPaymentRequest.getOrganizationAccountDetails(), "receiving account");
-            Optional<CustomerPayment> customerPaymentOptional = customerPaymentRepo.findById(customerPaymentRequest.getId());
+            if (customerPaymentRequest.getOrganizationAccountDetails().isEmpty()
+                    || customerPaymentRequest.getOrganizationAccountDetails().stream().anyMatch(detail ->
+                    detail == null || detail.getOrganizationAcctId() <= 0
+                            || !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)) {
+                throw new IllegalArgumentException("Valid receiving account amounts are required");
+            }
+            Optional<CustomerPayment> customerPaymentOptional = customerPaymentRepo.findByIdForUpdate(customerPaymentRequest.getId());
 
             if (customerPaymentOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid customer payment");
@@ -332,10 +384,15 @@ public class CustomerPaymentService {
 
             if (customerPayment.isPaymentAddedToAccount())
                 throw new IllegalArgumentException("Already posted to accounts");
+            if (customerPayment.getPaymentStatus() != PAID
+                    || !Double.isFinite(customerPayment.getAmount()) || customerPayment.getAmount() <= 0) {
+                throw new IllegalArgumentException("Only a received payment can be deposited");
+            }
 
 
             double receivingAccountAmount = customerPaymentRequest.getOrganizationAccountDetails().stream().
-                    mapToDouble(OrganizationAccountDetail::getAmount).sum();
+                    map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
 
             if (receivingAccountAmount > 0)
                 customerPayment.setPaymentAddedToAccount(true);
@@ -382,8 +439,10 @@ public class CustomerPaymentService {
                     organizationAccountDetail.setCustomerId(customerAccountOptional.get().getCustomer().getCustomerId());
                     organizationAccountDetail.setCustomerAccountId(customerAccountOptional.get().getId());
                     organizationAccountDetail.setTransactionCategory(TransactionCategory.CUSTOMER_PAYMENT);
+                    organizationAccountDetail.setTransactionType(TransactionType.DEBIT);
                     organizationAccountDetail.setComments("Paid By " + customerName + " for Unit # " + unitSerial + " of " + projectName);
-                    organizationAccountService.addOrgAcctDetail(organizationAccountDetail, loggedInUser);
+                    addReceivingAccountDetail(organizationAccountDetail,
+                            customerAccountOptional.get().getCustomer().getOrganizationId(), loggedInUser);
 
                 }
             }
@@ -623,9 +682,9 @@ public class CustomerPaymentService {
                 throw new IllegalArgumentException("At least one payment detail is required");
             }
 
-            CustomerPayment payment = customerPaymentRepo.findById(request.getId())
+            CustomerPayment payment = customerPaymentRepo.findByIdForUpdate(request.getId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Payment"));
-            CustomerAccount customerAccount = customerAccountRepo.findById(payment.getCustomerAccountId())
+            CustomerAccount customerAccount = customerAccountRepo.findByIdForUpdate(payment.getCustomerAccountId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Customer Account"));
             List<CustomerPaymentDetail> previousDetails =
                     customerPaymentDetailRepo.findByCustomerPaymentId(payment.getId());
@@ -636,13 +695,15 @@ public class CustomerPaymentService {
             if (request.getCustomerPaymentDetails().stream().anyMatch(Objects::isNull)) {
                 throw new IllegalArgumentException("Payment details cannot contain null entries");
             }
-            double newAmount = request.getCustomerPaymentDetails().stream()
-                    .mapToDouble(CustomerPaymentDetail::getAmount)
-                    .sum();
-            if (!Double.isFinite(newAmount) || newAmount <= 0
-                    || request.getCustomerPaymentDetails().stream()
+            if (request.getCustomerPaymentDetails().stream()
                     .anyMatch(detail -> !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)) {
                 throw new IllegalArgumentException("Payment detail amounts must be greater than zero");
+            }
+            double newAmount = request.getCustomerPaymentDetails().stream()
+                    .map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
+            if (!Double.isFinite(newAmount) || newAmount <= 0) {
+                throw new IllegalArgumentException("Invalid payment total");
             }
             if (customerAccount.getTotalBalanceAmount() + oldAmount < newAmount) {
                 throw new IllegalArgumentException("Invalid Amount!");
@@ -657,12 +718,14 @@ public class CustomerPaymentService {
                     throw new IllegalArgumentException(
                             "Deposited payments must include their organization account details when edited");
                 }
-                double depositedAmount = replacementOrgDetails.stream()
-                        .mapToDouble(OrganizationAccountDetail::getAmount)
-                        .sum();
                 if (replacementOrgDetails.stream().anyMatch(detail ->
-                        !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)
-                        || Math.abs(depositedAmount - newAmount) > 0.01) {
+                        !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0)) {
+                    throw new IllegalArgumentException("Organization account amounts must be greater than zero");
+                }
+                double depositedAmount = replacementOrgDetails.stream()
+                        .map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
+                if (Double.compare(depositedAmount, newAmount) != 0) {
                     throw new IllegalArgumentException(
                             "Organization account amounts must equal the payment amount");
                 }
@@ -675,8 +738,9 @@ public class CustomerPaymentService {
                 throw new IllegalArgumentException("Undeposited payments cannot include organization account details");
             }
 
+            LocalDateTime journalDate = LocalDateTime.now();
             journalEntryService.reverseJournalEntriesForCustomerPayment(
-                    customerAccount, payment, loggedInUser);
+                    customerAccount, payment, loggedInUser, journalDate);
 
             customerAccount.setTotalPaidAmount(customerAccount.getTotalPaidAmount() - oldAmount + newAmount);
             customerAccount.setTotalBalanceAmount(customerAccount.getTotalBalanceAmount() + oldAmount - newAmount);
@@ -684,7 +748,8 @@ public class CustomerPaymentService {
             customerAccountRepo.save(customerAccount);
 
             for (OrganizationAccountDetail oldDetail : previousOrgDetails) {
-                OrganizationAccount oldAccount = organizationAccountRepo.findById(oldDetail.getOrganizationAcctId())
+                OrganizationAccount oldAccount = organizationAccountRepo.findByIdAndOrganizationIdForUpdate(
+                                oldDetail.getOrganizationAcctId(), customerAccount.getCustomer().getOrganizationId())
                         .orElseThrow(() -> new IllegalArgumentException("Invalid organization account"));
                 oldAccount.setTotalAmount(oldAccount.getTotalAmount() - oldDetail.getAmount());
                 organizationAccountRepo.save(oldAccount);
@@ -731,7 +796,7 @@ public class CustomerPaymentService {
 
                 for (OrganizationAccountDetail requestedDetail : replacementOrgDetails) {
                     OrganizationAccount orgAccount = organizationAccountRepo
-                            .findByIdAndOrganizationId(
+                            .findByIdAndOrganizationIdForUpdate(
                                     requestedDetail.getOrganizationAcctId(),
                                     customerAccount.getCustomer().getOrganizationId())
                             .orElseThrow(() -> new IllegalArgumentException("Invalid organization account"));
@@ -769,7 +834,8 @@ public class CustomerPaymentService {
                     savedOrgDetails,
                     customerAccount.getUnit().getId(),
                     bookingId,
-                    loggedInUser);
+                    loggedInUser,
+                    journalDate);
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, payment);
         } catch (IllegalArgumentException e) {
@@ -789,14 +855,14 @@ public class CustomerPaymentService {
             ValidationService.validate(request.getId(), "customer Payment");
 
 
-            Optional<CustomerPayment> customerPaymentOptional = customerPaymentRepo.findById(request.getId());
+            Optional<CustomerPayment> customerPaymentOptional = customerPaymentRepo.findByIdForUpdate(request.getId());
 
             if (customerPaymentOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid Payment");
 
             CustomerPayment customerPayment = customerPaymentOptional.get();
 
-            Optional<CustomerAccount> customerAccountOptional = customerAccountRepo.findById(customerPayment.getCustomerAccountId());
+            Optional<CustomerAccount> customerAccountOptional = customerAccountRepo.findByIdForUpdate(customerPayment.getCustomerAccountId());
             if (customerAccountOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid Customer Account");
 
@@ -816,7 +882,8 @@ public class CustomerPaymentService {
             }
             for (OrganizationAccountDetail orgDetail : orgDetails) {
                 OrganizationAccount organizationAccount = organizationAccountRepo
-                        .findById(orgDetail.getOrganizationAcctId())
+                        .findByIdAndOrganizationIdForUpdate(orgDetail.getOrganizationAcctId(),
+                                customerAccount.getCustomer().getOrganizationId())
                         .orElseThrow(() -> new IllegalArgumentException("Invalid organization account"));
                 organizationAccount.setTotalAmount(organizationAccount.getTotalAmount() - orgDetail.getAmount());
                 organizationAccountRepo.save(organizationAccount);
@@ -836,6 +903,15 @@ public class CustomerPaymentService {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
+        }
+    }
+
+    private void addReceivingAccountDetail(OrganizationAccountDetail detail, long organizationId, String user) {
+        organizationAccountRepo.findByIdAndOrganizationIdForUpdate(detail.getOrganizationAcctId(), organizationId)
+                .orElseThrow(() -> new IllegalArgumentException("Invalid organization account"));
+        Map<String, Object> response = organizationAccountService.addOrgAcctDetail(detail, user);
+        if (!Responses.SUCCESS.getResponseCode().equals(response.get("responseCode"))) {
+            throw new IllegalStateException("Could not save receiving account detail: " + response.get("data"));
         }
     }
 

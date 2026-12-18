@@ -473,6 +473,10 @@ public class AccountService {
         try {
             AccountCategory category = categoryRepo.findById(request.getAccountCategoryId())
                     .orElseThrow(() -> new RuntimeException("Account category not found"));
+            if (category.getOrganization() == null
+                    || category.getOrganization().getOrganizationId() != organizationId) {
+                throw new IllegalArgumentException("Account category does not belong to this organization");
+            }
 
             if (groupRepo.existsByNameAndOrganization_OrganizationId(request.getName(), organizationId)) {
                 throw new RuntimeException("Account group already exists for this organization");
@@ -519,6 +523,10 @@ public class AccountService {
 
             AccountCategory category = categoryRepo.findById(request.getAccountCategoryId())
                     .orElseThrow(() -> new RuntimeException("Account category not found"));
+            if (category.getOrganization() == null
+                    || category.getOrganization().getOrganizationId() != organizationId) {
+                throw new IllegalArgumentException("Account category does not belong to this organization");
+            }
 
             if (groupRepo.existsByNameAndOrganization_OrganizationIdAndIdNot(
                     request.getName(), organizationId, groupId)) {

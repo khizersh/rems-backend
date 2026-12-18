@@ -51,6 +51,9 @@ public class JournalEntry {
     @Column(nullable = true)
     private Long additionalReferenceId;
 
+    @Column(name = "reversed_by_journal_id")
+    private Long reversedByJournalId;
+
     @Column(nullable = true)
     private String description;
 
@@ -74,5 +77,4 @@ public class JournalEntry {
         }
     }
 }
-
 
