@@ -35,4 +35,10 @@ public interface JournalEntryRepository extends JpaRepository<JournalEntry, Long
     List<JournalEntry> findAllByOrganizationIdAndExpenseId(long organizationId, Long expenseId);
     List<JournalEntry> findAllByOrganizationIdAndReferenceTypeAndDescriptionEndingWith(
             long organizationId, String referenceType, String description);
+    List<JournalEntry> findAllByOrganizationIdAndBookingIdAndStatus(
+            long organizationId, Long bookingId, JournalEntryStatus status);
+    boolean existsByOrganizationIdAndBookingIdAndReferenceTypeAndStatus(
+            long organizationId, Long bookingId, String referenceType, JournalEntryStatus status);
+    boolean existsByOrganizationIdAndReferenceTypeAndAdditionalReferenceIdAndStatus(
+            long organizationId, String referenceType, Long additionalReferenceId, JournalEntryStatus status);
 }

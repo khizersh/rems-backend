@@ -74,7 +74,6 @@ public class BookingService {
             if (bookingRepository.existsByUnit_IdAndIsActiveTrue(booking.getUnitId()))
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "This unit is already booked!");
 
-
             if (booking.getCustomerId() == null)
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Invalid Customer!");
 
@@ -83,21 +82,25 @@ public class BookingService {
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Invalid Customer!");
 
             Customer customer = customerOptional.get();
-            customer.setUnitCount(customer.getUnitCount() + 1);
-            customerRepo.save(customer);
-            booking.setCustomer(customer);
-
             Optional<Unit> unitOptional = unitRepo.findById(booking.getUnitId());
             if (!unitOptional.isPresent()) {
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Invalid selected unit!");
             }
 
             Unit unit = unitOptional.get();
+            if (!Objects.equals(booking.getOrganizationId(), customer.getOrganizationId())) {
+                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER,
+                        "Customer does not belong to the booking organization!");
+            }
+            customer.setUnitCount(customer.getUnitCount() + 1);
+            customerRepo.save(customer);
+            booking.setCustomer(customer);
             booking.setUnit(unit);
 
-
-
             PaymentSchedule paymentSchedule = booking.getPaymentSchedule();
+            if (paymentSchedule == null) {
+                throw new IllegalArgumentException("Payment schedule is required");
+            }
             paymentSchedule.setCreatedBy(loggedInUser);
             paymentSchedule.setUpdatedBy(loggedInUser);
             paymentSchedule.setUnit(booking.getUnit());
@@ -111,17 +114,23 @@ public class BookingService {
             Map<String, Object> createPaymentScheduler = paymentSchedulerService.createSchedule(paymentSchedule, paymentSchedule.getPaymentPlanType());
             if (createPaymentScheduler != null) {
                 if (!createPaymentScheduler.get(RESPONSE_CODE).equals(Responses.SUCCESS.getResponseCode())) {
+                    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
                     return createPaymentScheduler;
                 }
                 createPaymentScheduler.get(DATA);
             }
 
 
-            Optional<Floor> optionalFloor = floorRepo.findById(unit.getFloorId());
-
-            if (optionalFloor.isPresent()) {
-                booking.setProjectId(optionalFloor.get().getProjectId());
+            Floor floor = floorRepo.findById(unit.getFloorId())
+                    .orElseThrow(() -> new IllegalArgumentException("Selected unit has no valid floor"));
+            Project project = projectRepo.findByProjectIdAndIsActiveTrue(floor.getProjectId())
+                    .orElseThrow(() -> new IllegalArgumentException("Selected project is not active"));
+            if ((booking.getProjectId() != null && !Objects.equals(booking.getProjectId(), floor.getProjectId()))
+                    || !Objects.equals(project.getOrganizationId(), customer.getOrganizationId())
+                    || !Objects.equals(booking.getOrganizationId(), customer.getOrganizationId())) {
+                throw new IllegalArgumentException("Selected unit does not belong to the booking project");
             }
+            booking.setProjectId(floor.getProjectId());
 
             booking.setUnitSerial(unit.getSerialNo());
             booking.setCreatedBy(loggedInUser);
@@ -135,7 +144,7 @@ public class BookingService {
                 journalEntryService.createJournalEntryForExistingBooking(
                         bookingSaved, openingReceivable, loggedInUser);
             } else {
-                journalEntryService.createJournalEntryForBooking(booking, loggedInUser);
+                journalEntryService.createJournalEntryForBooking(bookingSaved, loggedInUser);
             }
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, bookingSaved);
@@ -159,13 +168,17 @@ public class BookingService {
             validateBooking(booking);
 
 
-            Booking bookingSaved = bookingRepository.findById(booking.getId())
+            Booking bookingSaved = bookingRepository.findByIdForUpdate(booking.getId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Booking!"));
 
-
-
-
-
+            if (!bookingSaved.isActive()) {
+                throw new IllegalArgumentException("Cancelled bookings cannot be updated");
+            }
+            if (!Objects.equals(booking.getCustomerId(), bookingSaved.getCustomerId())
+                    || !Objects.equals(booking.getUnitId(), bookingSaved.getUnitId())
+                    || !Objects.equals(booking.getOrganizationId(), bookingSaved.getOrganizationId())) {
+                throw new IllegalArgumentException("Booking customer, unit and organization cannot be changed");
+            }
             if (booking.getCustomerId() == null)
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Invalid Customer!");
 
@@ -174,6 +187,9 @@ public class BookingService {
                 return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Invalid Customer!");
 
             Customer customer = customerOptional.get();
+            if (!Objects.equals(customer.getOrganizationId(), bookingSaved.getOrganizationId())) {
+                throw new IllegalArgumentException("Customer does not belong to the booking organization");
+            }
             booking.setCustomer(customer);
 
             Optional<Unit> unitOptional = unitRepo.findById(booking.getUnitId());
@@ -182,11 +198,30 @@ public class BookingService {
             }
 
             Unit unit = unitOptional.get();
+            if (!Objects.equals(unit.getId(), bookingSaved.getUnitId())) {
+                throw new IllegalArgumentException("Booking unit cannot be changed");
+            }
             booking.setUnit(unit);
 
 
 
             PaymentSchedule paymentScheduleCurrent = booking.getPaymentSchedule();
+            if (paymentScheduleCurrent == null) {
+                throw new IllegalArgumentException("Payment schedule is required");
+            }
+            CustomerAccount customerAccountReference = customerAccountRepo
+                    .findByCustomer_CustomerIdAndUnit_IdAndIsActiveTrue(
+                            bookingSaved.getCustomerId(), bookingSaved.getUnitId())
+                    .orElseThrow(() -> new IllegalArgumentException("Active customer account not found"));
+            CustomerAccount customerAccount = customerAccountRepo.findByIdForUpdate(customerAccountReference.getId())
+                    .orElseThrow(() -> new IllegalArgumentException("Active customer account not found"));
+            PaymentSchedule persistedSchedule = paymentScheduleRepo
+                    .findByUnitIdAndPaymentScheduleTypeAndIsActiveTrueForUpdate(
+                            bookingSaved.getUnitId(), PaymentScheduleType.CUSTOMER)
+                    .orElseThrow(() -> new IllegalArgumentException("Active customer payment schedule not found"));
+            if (paymentScheduleCurrent.getId() != persistedSchedule.getId()) {
+                throw new IllegalArgumentException("Payment schedule does not belong to this booking");
+            }
             paymentScheduleCurrent.setCreatedBy(loggedInUser);
             paymentScheduleCurrent.setUpdatedBy(loggedInUser);
             paymentScheduleCurrent.setUnit(booking.getUnit());
@@ -196,33 +231,37 @@ public class BookingService {
             unit.setPaymentPlanType(paymentScheduleCurrent.getPaymentPlanType());
             unitRepo.save(unit);
 
-            double oldTotalAmount = paymentScheduleRepo.findByUnitIdAndPaymentScheduleTypeAndIsActiveTrue(
-                    booking.getUnitId(), PaymentScheduleType.CUSTOMER).get().getTotalAmount();
+            double oldTotalAmount = persistedSchedule.getTotalAmount();
 
             Map<String, Object> createPaymentScheduler = paymentSchedulerService.updateSchedule(paymentScheduleCurrent, paymentScheduleCurrent.getPaymentPlanType());
             if (createPaymentScheduler != null) {
                 if (!createPaymentScheduler.get(RESPONSE_CODE).equals(Responses.SUCCESS.getResponseCode())) {
+                    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
                     return createPaymentScheduler;
                 }
                 createPaymentScheduler.get(DATA);
             }
 
 
-            Optional<Floor> optionalFloor = floorRepo.findById(unit.getFloorId());
-
-            if (optionalFloor.isPresent()) {
-                booking.setProjectId(optionalFloor.get().getProjectId());
+            Floor floor = floorRepo.findById(unit.getFloorId())
+                    .orElseThrow(() -> new IllegalArgumentException("Selected unit has no valid floor"));
+            if (!Objects.equals(bookingSaved.getProjectId(), floor.getProjectId())) {
+                throw new IllegalArgumentException("Selected unit does not belong to the booking project");
             }
 
             bookingSaved.setUnitSerial(unit.getSerialNo());
-            bookingSaved.setCreatedBy(loggedInUser);
             bookingSaved.setUpdatedBy(loggedInUser);
             bookingSaved.setFloorId(unit.getFloorId());
+            double newTotalAmount = paymentScheduleCurrent.getTotalAmount();
+            if (!Double.isFinite(newTotalAmount) || newTotalAmount < customerAccount.getTotalPaidAmount()) {
+                throw new IllegalArgumentException(
+                        "Booking amount cannot be reduced below the amount already paid");
+            }
             bookingSaved = bookingRepository.save(bookingSaved);
-            bookingSaved.setPaymentSchedule(booking.getPaymentSchedule());
+            bookingSaved.setTotalAmount(newTotalAmount);
+            bookingSaved.setPaymentSchedule(paymentScheduleCurrent);
             updateCustomerAccount(bookingSaved, loggedInUser, paymentScheduleCurrent.getPaymentPlanType());
 
-            double newTotalAmount = paymentScheduleCurrent.getTotalAmount();
             journalEntryService.createJournalEntryForBookingUpdate(bookingSaved, oldTotalAmount, newTotalAmount, loggedInUser);
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, bookingSaved);
@@ -376,10 +415,15 @@ public class BookingService {
         if (schedule == null) {
             throw new IllegalArgumentException("Payment schedule is required for an existing booking.");
         }
-        if (booking.getPaidAmount() < 0) {
+        double totalAmount = schedule.getActualAmount()
+                + schedule.getMiscellaneousAmount()
+                + schedule.getDevelopmentAmount();
+        if (!Double.isFinite(totalAmount) || totalAmount <= 0
+                || !Double.isFinite(booking.getPaidAmount()) || booking.getPaidAmount() < 0) {
             throw new IllegalArgumentException("Paid amount cannot be negative.");
         }
-        if (booking.getPaidAmount() > schedule.getTotalAmount()) {
+        schedule.setTotalAmount(totalAmount);
+        if (booking.getPaidAmount() > totalAmount) {
             throw new IllegalArgumentException("Paid amount cannot exceed the payment schedule total amount.");
         }
     }

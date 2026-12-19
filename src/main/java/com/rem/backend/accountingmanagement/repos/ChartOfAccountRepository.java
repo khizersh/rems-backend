@@ -13,8 +13,8 @@ import java.util.Optional;
 public interface ChartOfAccountRepository extends JpaRepository<ChartOfAccount, Long> {
     List<ChartOfAccount> findAllByOrganization_OrganizationId(long organizationId);
 
-    Optional<ChartOfAccount>
-    findFirstByOrganization_OrganizationIdAndOrganizationAccountIdAndStatusAndAccountGroup_NameIgnoreCase(
+    List<ChartOfAccount>
+    findAllByOrganization_OrganizationIdAndOrganizationAccountIdAndStatusAndAccountGroup_NameIgnoreCase(
             long organizationId,
             long organizationAccountId,
             AccountStatus status,
@@ -56,6 +56,5 @@ public interface ChartOfAccountRepository extends JpaRepository<ChartOfAccount, 
     );
 
 }
-
 
 

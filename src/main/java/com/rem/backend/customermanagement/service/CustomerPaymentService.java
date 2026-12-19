@@ -200,7 +200,13 @@ public class CustomerPaymentService {
             CustomerAccount customerAccount = customerAccountOp.get();
             Optional<com.rem.backend.bookingmanagement.entity.Booking> bookingOptional = bookingRepository
                     .findByCustomerIdAndUnitIdAndIsActiveTrue(customerAccount.getCustomer().getCustomerId(), customerAccount.getUnit().getId());
-            if (bookingOptional.isPresent() && bookingOptional.get().isBookingComplete()) {
+            if (!customerAccount.isActive() || bookingOptional.isEmpty()
+                    || !Objects.equals(bookingOptional.get().getOrganizationId(),
+                            customerAccount.getCustomer().getOrganizationId())
+                    || bookingOptional.get().getProjectId() != customerAccount.getProject().getProjectId()) {
+                throw new IllegalArgumentException("An active booking for this customer account is required");
+            }
+            if (bookingOptional.get().isBookingComplete()) {
                 throw new IllegalArgumentException("Booking is marked complete; no further payments are allowed.");
             }
 
@@ -229,6 +235,11 @@ public class CustomerPaymentService {
             if (totalReceivedAmount < currentPaidAmount)
                 throw new IllegalArgumentException("Invalid Amount!");
             if (!newPayment) {
+                if (existingPayment.getReceivedAmount() > 0
+                        && existingPayment.isPaymentAddedToAccount() != !receivingDetails.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Partial receipts for an installment must use the same deposit status");
+                }
                 double remainingForPayment = existingPayment.getRemainingAmount() > 0
                         ? existingPayment.getRemainingAmount()
                         : existingPayment.getAmount() - existingPayment.getReceivedAmount();
@@ -244,7 +255,8 @@ public class CustomerPaymentService {
             existingPayment.setSerialNo(customerPayment.getSerialNo());
             existingPayment.setPaymentType(paymentDetails.size() == 1
                     ? paymentDetails.get(0).getPaymentType() : PaymentType.CUSTOM);
-            existingPayment.setPaymentAddedToAccount(!receivingDetails.isEmpty());
+            existingPayment.setPaymentAddedToAccount(!receivingDetails.isEmpty()
+                    || existingPayment.isPaymentAddedToAccount());
 
             if (newPayment) {
                 existingPayment.setAmount(currentPaidAmount);
@@ -347,7 +359,9 @@ public class CustomerPaymentService {
                     customerPayment.getOrganizationAccountDetails(),
                     customerAccountOptional.get().getUnit().getId(),
                     bookingId,
-                    loggedInUser
+                    loggedInUser,
+                    customerPayment.getPaidDate(),
+                    currentPaidAmount
 
             );
             customerAccountRepo.save(customerAccount);
@@ -385,7 +399,8 @@ public class CustomerPaymentService {
             if (customerPayment.isPaymentAddedToAccount())
                 throw new IllegalArgumentException("Already posted to accounts");
             if (customerPayment.getPaymentStatus() != PAID
-                    || !Double.isFinite(customerPayment.getAmount()) || customerPayment.getAmount() <= 0) {
+                    || !Double.isFinite(customerPayment.getAmount()) || customerPayment.getAmount() <= 0
+                    || Double.compare(customerPayment.getReceivedAmount(), customerPayment.getAmount()) != 0) {
                 throw new IllegalArgumentException("Only a received payment can be deposited");
             }
 
@@ -401,10 +416,11 @@ public class CustomerPaymentService {
 
 
             Optional<CustomerAccount> customerAccountOptional =
-                    customerAccountRepo.findById(customerPayment.getCustomerAccountId());
+                    customerAccountRepo.findByIdForUpdate(customerPayment.getCustomerAccountId());
 
             if (customerAccountOptional.isEmpty())
                 throw new IllegalArgumentException("Invalid Customer Account");
+            requireActiveBooking(customerAccountOptional.get());
 
             Map<String, Object> customerData = customerRepo.getAllDetailsByCustomerId(
                     customerAccountOptional.get().getCustomer().getCustomerId(),
@@ -684,14 +700,26 @@ public class CustomerPaymentService {
 
             CustomerPayment payment = customerPaymentRepo.findByIdForUpdate(request.getId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Payment"));
+            if (payment.getPaymentStatus() != PAID
+                    || payment.getReceivedAmount() <= 0
+                    || Double.compare(payment.getReceivedAmount(), payment.getAmount()) != 0) {
+                throw new IllegalArgumentException("Only a fully received installment can be edited");
+            }
             CustomerAccount customerAccount = customerAccountRepo.findByIdForUpdate(payment.getCustomerAccountId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid Customer Account"));
+            requireActiveBooking(customerAccount);
             List<CustomerPaymentDetail> previousDetails =
                     customerPaymentDetailRepo.findByCustomerPaymentId(payment.getId());
             List<OrganizationAccountDetail> previousOrgDetails =
                     getOrganizationAccountDetailsForPayment(payment.getId(), previousDetails);
 
-            double oldAmount = payment.getAmount();
+            double oldAmount = payment.getReceivedAmount();
+            double previousDetailsAmount = previousDetails.stream()
+                    .map(detail -> BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add).doubleValue();
+            if (Double.compare(previousDetailsAmount, oldAmount) != 0) {
+                throw new IllegalArgumentException("Payment detail history does not match the received amount");
+            }
             if (request.getCustomerPaymentDetails().stream().anyMatch(Objects::isNull)) {
                 throw new IllegalArgumentException("Payment details cannot contain null entries");
             }
@@ -867,8 +895,18 @@ public class CustomerPaymentService {
                 throw new IllegalArgumentException("Invalid Customer Account");
 
             CustomerAccount customerAccount = customerAccountOptional.get();
-            customerAccount.setTotalPaidAmount(customerAccount.getTotalPaidAmount() - customerPayment.getAmount());
-            customerAccount.setTotalBalanceAmount(customerAccount.getTotalBalanceAmount() + customerPayment.getAmount());
+            requireActiveBooking(customerAccount);
+            double receivedAmount = customerPayment.getReceivedAmount();
+            if (!Double.isFinite(receivedAmount) || receivedAmount < 0
+                    || receivedAmount > customerAccount.getTotalPaidAmount()) {
+                throw new IllegalArgumentException("Invalid received payment amount");
+            }
+            if (receivedAmount == 0 && (customerPayment.getPaymentStatus() != PaymentStatus.UNPAID
+                    || customerPayment.isPaymentAddedToAccount())) {
+                throw new IllegalArgumentException("Unpaid installment has inconsistent receipt state");
+            }
+            customerAccount.setTotalPaidAmount(customerAccount.getTotalPaidAmount() - receivedAmount);
+            customerAccount.setTotalBalanceAmount(customerAccount.getTotalBalanceAmount() + receivedAmount);
             customerAccount.setUpdatedBy(loggedInUser);
             customerAccountRepo.save(customerAccount);
 
@@ -879,6 +917,10 @@ public class CustomerPaymentService {
             if (customerPayment.isPaymentAddedToAccount() && orgDetails.isEmpty()) {
                 throw new IllegalArgumentException(
                         "Cannot delete deposited payment because its organization account records were not found");
+            }
+            if (receivedAmount > 0) {
+                journalEntryService.reverseJournalEntriesForCustomerPayment(
+                        customerAccount, customerPayment, loggedInUser);
             }
             for (OrganizationAccountDetail orgDetail : orgDetails) {
                 OrganizationAccount organizationAccount = organizationAccountRepo
@@ -891,11 +933,12 @@ public class CustomerPaymentService {
 
             customerPaymentDetailRepo.deleteAll(customerPaymentDetails);
             organizationAccountDetailRepo.deleteAll(orgDetails);
-            journalEntryService.reverseJournalEntriesForCustomerPayment(
-                    customerAccount, customerPayment, loggedInUser);
-            customerPaymentRepo.deleteById(request.getId());
+            customerPayment.setStatus(0);
+            customerPayment.setUpdatedBy(loggedInUser);
+            customerPaymentRepo.save(customerPayment);
 
-            return ResponseMapper.buildResponse(Responses.SUCCESS, "Deleted Successfully!");
+            return ResponseMapper.buildResponse(Responses.SUCCESS,
+                    receivedAmount == 0 ? "Unpaid installment cancelled" : "Payment cancelled");
         } catch (IllegalArgumentException e) {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
@@ -914,6 +957,19 @@ public class CustomerPaymentService {
             throw new IllegalStateException("Could not save receiving account detail: " + response.get("data"));
         }
     }
+
+    private void requireActiveBooking(CustomerAccount customerAccount) {
+        com.rem.backend.bookingmanagement.entity.Booking booking = bookingRepository
+                .findByCustomerIdAndUnitIdAndIsActiveTrue(
+                        customerAccount.getCustomer().getCustomerId(), customerAccount.getUnit().getId())
+                .orElseThrow(() -> new IllegalArgumentException("An active booking is required"));
+        if (!customerAccount.isActive()
+                || !Objects.equals(booking.getOrganizationId(), customerAccount.getCustomer().getOrganizationId())
+                || booking.getProjectId() != customerAccount.getProject().getProjectId()) {
+            throw new IllegalArgumentException("Customer account does not belong to the active booking");
+        }
+    }
+
 
     private List<OrganizationAccountDetail> getOrganizationAccountDetailsForPayment(
             long customerPaymentId,

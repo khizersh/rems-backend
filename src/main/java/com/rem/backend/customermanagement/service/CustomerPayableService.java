@@ -2,6 +2,7 @@ package com.rem.backend.customermanagement.service;
 
 
 import com.rem.backend.accountingmanagement.service.JournalEntryService;
+import com.rem.backend.organizationmanagement.enums.TransactionCategory;
 import com.rem.backend.organizationmanagement.service.OrganizationAccountService;
 import com.rem.backend.dto.booking.BookingCancellationRequest;
 import com.rem.backend.dto.customerpayable.CustomerPayableDetailListDto;
@@ -11,6 +12,8 @@ import com.rem.backend.customermanagement.entity.CustomerPayable;
 import com.rem.backend.customermanagement.entity.CustomerPayableDetail;
 import com.rem.backend.customermanagement.entity.CustomerPayableFeeDetail;
 import com.rem.backend.organizationmanagement.entity.OrganizationAccountDetail;
+import com.rem.backend.organizationmanagement.entity.OrganizationAccount;
+import com.rem.backend.organizationmanagement.repository.OrganizationAccoutRepo;
 import com.rem.backend.enums.CustomerPayableStatus;
 import com.rem.backend.enums.FeeType;
 import com.rem.backend.enums.TransactionType;
@@ -40,6 +43,7 @@ public class CustomerPayableService {
     private final CustomerPayableDetailRepository customerPayableDetailRepository;
     private final CustomerPayableFeeDetailRepo customerPayableFeeDetailRepo;
     private final OrganizationAccountService organizationAccountService;
+    private final OrganizationAccoutRepo organizationAccountRepo;
     private final JournalEntryService journalEntryService;
 
 
@@ -120,27 +124,28 @@ public class CustomerPayableService {
             String loggedInUser) {
 
         try {
-            CustomerPayable customerPayable = customerPayableRepository.findById(customerPayableId)
+            CustomerPayable customerPayable = customerPayableRepository.findByIdForUpdate(customerPayableId)
                     .orElseThrow(() -> new Exception("Customer Payable doesn't exist or is already cancelled"));
-            OrganizationAccountDetail organizationAccountDetail = null;
-
-            if (customerPayable.getBalanceAmount() <= 0)
+            if (dtoList == null || dtoList.getDetails() == null || dtoList.getDetails().isEmpty())
+                throw new IllegalArgumentException("At least one refund payment detail is required");
+            if (customerPayable.getBalanceAmount() <= 0
+                    || CustomerPayableStatus.PAID.name().equalsIgnoreCase(customerPayable.getStatus()))
                 throw new RuntimeException("This booking is already paid!.");
 
-
-            double totalSumOfAmount = dtoList.getDetails().stream().
-                    mapToDouble(detail -> detail.getAmount()).sum();
-
-
+            if (dtoList.getDetails().stream().anyMatch(detail -> detail == null
+                    || detail.getOrganizationAccountId() == null
+                    || detail.getOrganizationAccountId() <= 0
+                    || !Double.isFinite(detail.getAmount()) || detail.getAmount() <= 0))
+                throw new IllegalArgumentException("Refund allocations must have a valid bank and positive amount");
+            double totalSumOfAmount = dtoList.getDetails().stream()
+                    .map(detail -> java.math.BigDecimal.valueOf(detail.getAmount()))
+                    .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add).doubleValue();
             double totalPaid = customerPayable.getTotalPaid();
-
             double balance = customerPayable.getBalanceAmount();
-
-            if (balance - totalSumOfAmount < 0)
+            if (!Double.isFinite(totalSumOfAmount) || totalSumOfAmount > balance)
                 throw new RuntimeException("Amount exceed balance amount!");
 
             for (CustomerPayableDetailListDto.Detail d : dtoList.getDetails()) {
-
                 CustomerPayableDetail detail = new CustomerPayableDetail();
                 detail.setCustomerPayable(customerPayable);
                 detail.setPaymentType(d.getPaymentType());
@@ -149,15 +154,31 @@ public class CustomerPayableService {
                 detail.setChequeDate(d.getChequeDate());
                 detail.setCreatedBy(loggedInUser);
                 detail.setUpdatedBy(loggedInUser);
+                detail = customerPayableDetailRepository.save(detail);
 
-                organizationAccountDetail = getOrganizationAccountDetail(d, customerPayable);
+
+                OrganizationAccountDetail organizationAccountDetail = getOrganizationAccountDetail(d, customerPayable);
+                organizationAccountDetail.setCustomerPaymentDetailId(detail.getId());
+                organizationAccountDetail.setProjectId(customerPayable.getBooking().getProjectId());
+                organizationAccountDetail.setUnitSerialNo(customerPayable.getBooking().getUnitSerial());
+                organizationAccountDetail.setTransactionCategory(TransactionCategory.REFUND);
+                organizationAccountDetail.setComments(dtoList.getDetails().get(0).getComments());
+                organizationAccountDetail.setCustomerName(customerPayable.getCustomer().getName());
+
+
+                long organizationId = customerPayable.getCustomer().getOrganizationId();
+                organizationAccountRepo.findByIdAndOrganizationIdForUpdate(
+                                d.getOrganizationAccountId(), organizationId)
+                        .orElseThrow(() -> new IllegalArgumentException(
+                                "Refund bank account does not belong to the customer organization"));
+
 
                 organizationAccountService.deductFromOrgAcct(organizationAccountDetail, loggedInUser);
-
-                customerPayableDetailRepository.save(detail);
-
                 totalPaid = totalPaid + d.getAmount();
                 balance = balance - d.getAmount();
+                journalEntryService.createJournalEntryForRefundPayment(
+                        organizationId, organizationAccountDetail, d.getAmount(), customerPayable,
+                        detail.getId(), loggedInUser);
             }
 
 
@@ -171,13 +192,6 @@ public class CustomerPayableService {
             }
 
             customerPayableRepository.save(customerPayable);
-
-            journalEntryService.createJournalEntryForRefundPayment(customerPayable.getCustomer().getOrganizationId(),
-                    organizationAccountDetail,
-                    totalPaid,
-                    customerPayable,
-                    loggedInUser
-                    );
 
             CustomerPayableFeeDetailListDto feeDto =
                     CustomerPayableFeeDetailListDto.fromEntityList(customerPayable.getFeeDetails());
@@ -198,45 +212,40 @@ public class CustomerPayableService {
 
         try {
 
-            Optional<CustomerPayableFeeDetail> feeDetail = customerPayableFeeDetailRepo.findById(feesId);
-
-            if (feeDetail.isEmpty()) {
-                return ResponseMapper.buildResponse(
-                        Responses.SYSTEM_FAILURE,
-                        "Customer payable fee detail not found."
-                );
+            CustomerPayable customerPayable = customerPayableRepository.findByFeeDetailIdForUpdate(feesId)
+                    .orElseThrow(() -> new IllegalArgumentException("Customer payable fee detail not found"));
+            CustomerPayableFeeDetail customerPayableFeeDetail = customerPayableFeeDetailRepo.findById(feesId)
+                    .orElseThrow(() -> new IllegalArgumentException("Customer payable fee detail not found"));
+            if (customerPayableFeeDetailDto == null || customerPayableFeeDetailDto.getType() == null
+                    || !Double.isFinite(customerPayableFeeDetailDto.getValue())
+                    || customerPayableFeeDetailDto.getValue() < 0) {
+                throw new IllegalArgumentException("Refund fee details are invalid");
             }
-
-            CustomerPayableFeeDetail customerPayableFeeDetail = feeDetail.get();
-            CustomerPayable customerPayable = customerPayableFeeDetail.getCustomerPayable();
-
-            if (customerPayable.getTotalPaid() > 0) {
-                return ResponseMapper.buildResponse(
-                        Responses.SYSTEM_FAILURE,
-                        "Customer payable cannot be edited, payment already made."
-                );
+            double grossAmount = customerPayable.getTotalPayable();
+            double oldDeductions = customerPayable.getTotalDeductions();
+            double calculatedAmount = Utility.calculateFee(grossAmount, customerPayableFeeDetailDto);
+            double newDeductions = oldDeductions - customerPayableFeeDetail.getCalculatedAmount()
+                    + calculatedAmount;
+            double newRefund = grossAmount - newDeductions;
+            if (!Double.isFinite(calculatedAmount) || calculatedAmount < 0
+                    || newRefund < customerPayable.getTotalPaid()) {
+                throw new IllegalArgumentException("Updated fees exceed the refundable amount remaining");
             }
-
-            customerPayable.setTotalDeductions(customerPayable.getTotalDeductions()
-                    - customerPayableFeeDetail.getCalculatedAmount());
-
-            double calculatedAmount = Utility.calculateFee(customerPayable.getTotalRefund(),
-                    customerPayableFeeDetailDto);
-
-            customerPayable.setTotalDeductions(customerPayable.getTotalDeductions()
-                    + calculatedAmount);
-
-            customerPayable.setTotalPayable(customerPayable.getTotalRefund()
-                    - customerPayable.getTotalDeductions());
-
-            customerPayable.setBalanceAmount(customerPayable.getTotalPayable());
+            customerPayable.setTotalDeductions(newDeductions);
+            customerPayable.setTotalRefund(newRefund);
+            customerPayable.setBalanceAmount(newRefund - customerPayable.getTotalPaid());
+            customerPayable.setStatus(customerPayable.getBalanceAmount() == 0
+                    ? CustomerPayableStatus.PAID.name() : CustomerPayableStatus.UNPAID.name());
 
             customerPayableFeeDetail.setTitle(customerPayableFeeDetailDto.getTitle());
             customerPayableFeeDetail.setType(customerPayableFeeDetailDto.getType());
             customerPayableFeeDetail.setInputValue(customerPayableFeeDetailDto.getValue());
             customerPayableFeeDetail.setCalculatedAmount(calculatedAmount);
+            customerPayableFeeDetail.setDeduction(true);
             customerPayableFeeDetail.setUpdatedBy(loggedInUser);
 
+            journalEntryService.createJournalEntryForRefundFeeAdjustment(
+                    customerPayable, oldDeductions, newDeductions, loggedInUser);
             customerPayableRepository.save(customerPayable);
             customerPayableFeeDetailRepo.save(customerPayableFeeDetail);
 
@@ -266,7 +275,7 @@ public class CustomerPayableService {
             ValidationService.validate(request.getCustomerPayableId(), "Invalid Customer Payable!");
 
             CustomerPayable customerPayable =
-                    customerPayableRepository.findById(request.getCustomerPayableId())
+                    customerPayableRepository.findByIdForUpdate(request.getCustomerPayableId())
                             .orElseThrow(() -> new RuntimeException("CustomerPayable not found"));
 
             // 1️⃣ Update parent fields
@@ -285,13 +294,18 @@ public class CustomerPayableService {
             // 3️⃣ Clear list BUT keep same reference
             customerPayable.getFeeDetails().clear();
 
+            if (request.getFees() == null)
+                throw new IllegalArgumentException("Fee list is required");
+            double oldDeductions = customerPayable.getTotalDeductions();
+            double grossAmount = customerPayable.getTotalPayable();
             double totalDeductions = 0;
-            double totalRefund = 0;
 
             // 4️⃣ Process incoming fees
             for (BookingCancellationRequest.CustomerPayableFeesDto dto : request.getFees()) {
                 ValidationService.validate(dto.getType(), "Invalid Fee Type!");
                 ValidationService.validate(dto.getValue(), "Invalid Value!");
+                if (!Double.isFinite(dto.getValue()) || dto.getValue() < 0)
+                    throw new IllegalArgumentException("Fee value must be finite and non-negative");
 
                 CustomerPayableFeeDetail fee;
 
@@ -315,11 +329,13 @@ public class CustomerPayableService {
                 if (dto.getType() == FeeType.FIXED) {
                     calculatedAmount = dto.getValue();
                 } else {
-                    calculatedAmount =
-                            (customerPayable.getTotalPayable() / 100) * dto.getValue();
+                    calculatedAmount = (grossAmount / 100) * dto.getValue();
                 }
+                if (!Double.isFinite(calculatedAmount) || calculatedAmount < 0)
+                    throw new IllegalArgumentException("Calculated fee amount is invalid");
 
                 fee.setCalculatedAmount(calculatedAmount);
+                fee.setDeduction(true);
 
                 totalDeductions += calculatedAmount;
 
@@ -328,14 +344,18 @@ public class CustomerPayableService {
             }
 
             // 5️⃣ Update totals
-            customerPayable.setTotalRefund(customerPayable.getTotalPayable() - totalDeductions);
+            customerPayable.setTotalRefund(grossAmount - totalDeductions);
             customerPayable.setBalanceAmount(customerPayable.getTotalRefund() - customerPayable.getTotalPaid());
             customerPayable.setTotalDeductions(totalDeductions);
 
-            if (customerPayable.getTotalPaid() > customerPayable.getTotalRefund()) {
+            if (customerPayable.getTotalRefund() < customerPayable.getTotalPaid()) {
                 throw new IllegalArgumentException("Refund amount is less than paid amount!");
             }
 
+            customerPayable.setStatus(customerPayable.getBalanceAmount() == 0
+                    ? CustomerPayableStatus.PAID.name() : CustomerPayableStatus.UNPAID.name());
+            journalEntryService.createJournalEntryForRefundFeeAdjustment(
+                    customerPayable, oldDeductions, totalDeductions, loggedInUser);
             // 6️⃣ Save (cascade handles children)
             customerPayableRepository.save(customerPayable);
 

@@ -41,6 +41,9 @@ public class CustomerPayment {
     @Column(nullable = false)
     private long customerAccountId;
 
+    @Column(nullable = false, columnDefinition = "TINYINT(1) DEFAULT 1")
+    private int status = 1;
+
     @Column(columnDefinition = "TINYINT(1) DEFAULT 0")
     private boolean isPaymentAddedToAccount = false;
 

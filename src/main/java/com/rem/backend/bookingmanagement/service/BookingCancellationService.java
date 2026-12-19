@@ -3,11 +3,13 @@ package com.rem.backend.bookingmanagement.service;
 import com.rem.backend.accountingmanagement.service.JournalEntryService;
 import com.rem.backend.bookingmanagement.repository.BookingRepository;
 import com.rem.backend.customermanagement.repository.CustomerAccountRepo;
+import com.rem.backend.customermanagement.repository.CustomerPaymentRepo;
 import com.rem.backend.customermanagement.repository.CustomerPayableRepository;
 import com.rem.backend.dto.booking.BookingCancellationRequest;
 import com.rem.backend.dto.customerpayable.CustomerPayableDto;
 import com.rem.backend.bookingmanagement.entity.Booking;
 import com.rem.backend.customermanagement.entity.CustomerAccount;
+import com.rem.backend.customermanagement.entity.CustomerPayment;
 import com.rem.backend.customermanagement.entity.CustomerPayable;
 import com.rem.backend.customermanagement.entity.CustomerPayableFeeDetail;
 import com.rem.backend.paymentschedulemanagement.entity.PaymentSchedule;
@@ -39,6 +41,7 @@ public class BookingCancellationService {
 
     private final BookingRepository bookingRepository;
     private final CustomerAccountRepo customerAccountRepo;
+    private final CustomerPaymentRepo customerPaymentRepo;
     private final CustomerPayableRepository customerPayableRepository;
     private final PaymentScheduleRepository paymentScheduleRepository;
     private final ProjectRepo projectRepo;
@@ -107,7 +110,7 @@ public class BookingCancellationService {
 
         try {
 
-            Optional<Booking> bookingOptional = bookingRepository.findById(bookingId);
+            Optional<Booking> bookingOptional = bookingRepository.findByIdForUpdate(bookingId);
 
             if (bookingOptional.isEmpty() || !bookingOptional.get().isActive()) {
                 throw new IllegalArgumentException("Booking doesnt exists or is already cancelled");
@@ -125,23 +128,51 @@ public class BookingCancellationService {
 
 
 
-            CustomerAccount customerAccount = customerAccountOptional.get();
+            CustomerAccount customerAccount = customerAccountRepo
+                    .findByIdForUpdate(customerAccountOptional.get().getId())
+                    .orElseThrow(() -> new IllegalArgumentException("Customer Account not found"));
 
             PaymentSchedule paymentSchedule = paymentScheduleRepository.
                     findByCustomerAccountIdAndPaymentScheduleType(customerAccount.getId() ,
                             PaymentScheduleType.CUSTOMER);
+            if (paymentSchedule == null || !paymentSchedule.isActive()) {
+                throw new IllegalArgumentException("Active customer payment schedule not found");
+            }
 
+            List<CustomerPayment> payments = customerPaymentRepo.findByCustomerAccountId(customerAccount.getId());
+            double recordedPayments = payments.stream()
+                    .filter(payment -> payment.getPaymentStatus() != com.rem.backend.enums.PaymentStatus.UNPAID)
+                    .map(payment -> java.math.BigDecimal.valueOf(payment.getReceivedAmount()))
+                    .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add).doubleValue();
+            if (!Double.isFinite(recordedPayments) || recordedPayments < 0
+                    || !Double.isFinite(booking.getPaidAmount()) || booking.getPaidAmount() < 0
+                    || !Double.isFinite(customerAccount.getTotalPaidAmount())
+                    || customerAccount.getTotalPaidAmount() < 0
+                    || (booking.getBookingType() == com.rem.backend.enums.BookingType.EXISTING
+                    && Math.abs(customerAccount.getTotalPaidAmount() - booking.getPaidAmount() - recordedPayments) > 0.01)
+                    || (booking.getBookingType() != com.rem.backend.enums.BookingType.EXISTING
+                    && Math.abs(customerAccount.getTotalPaidAmount() - recordedPayments) > 0.01)) {
+                throw new IllegalArgumentException(
+                        "Customer payment history does not reconcile with the account; reconcile before cancellation");
+            }
+            deposited = customerAccount.getTotalPaidAmount();
             paymentSchedule.setActive(false);
             paymentSchedule.setUpdatedBy(loggedInUser);
             paymentScheduleRepository.save(paymentSchedule);
 
-
-
-            deposited = customerAccount.getTotalPaidAmount();
             CustomerPayable customerPayable = new CustomerPayable();
 
+            if (request == null || request.getFees() == null) {
+                throw new IllegalArgumentException("Cancellation fee list is required");
+            }
             for (BookingCancellationRequest.CustomerPayableFeesDto fee : request.getFees()) {
+                if (fee == null || fee.getType() == null || !Double.isFinite(fee.getValue()) || fee.getValue() < 0) {
+                    throw new IllegalArgumentException("Cancellation fee details are invalid");
+                }
                 double calculated = Utility.calculateFee(deposited, fee);
+                if (!Double.isFinite(calculated) || calculated < 0) {
+                    throw new IllegalArgumentException("Calculated cancellation fee is invalid");
+                }
                 totalFees += calculated;
 
                 CustomerPayableFeeDetail detail = new CustomerPayableFeeDetail();
@@ -155,6 +186,9 @@ public class BookingCancellationService {
                 detail.setUpdatedBy(loggedInUser);
                 feeDetails.add(detail);
 
+            }
+            if (!Double.isFinite(totalFees) || totalFees > deposited) {
+                throw new IllegalArgumentException("Cancellation fees exceed the refundable customer payments");
             }
 
             CustomerPayableDto customerPayableDto = buildCustomerPayableDto(booking, deposited, totalFees, request);
@@ -174,11 +208,18 @@ public class BookingCancellationService {
             customerAccount.setActive(false);
             customerAccountRepo.save(customerAccount);
 
+            payments.forEach(payment -> {
+                payment.setStatus(0);
+                payment.setUpdatedBy(loggedInUser);
+            });
+            customerPaymentRepo.saveAll(payments);
+
             journalEntryService.createJournalEntryForBookingCancellation(
                     booking.getOrganizationId(),
                     booking,
                     deposited,
                     totalFees,
+                    customerPayable.getId(),
                     loggedInUser
             );
 

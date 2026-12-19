@@ -24,6 +24,7 @@ public interface CustomerPaymentDetailRepo extends JpaRepository<CustomerPayment
         JOIN customer_account ca ON cp.customer_account_id = ca.id
         WHERE ca.customer_id = :customerId
         AND ca.is_active = 1
+        AND cp.status = 1
         GROUP BY cpd.payment_type
         ORDER BY totalAmount DESC
     """, nativeQuery = true)
@@ -37,6 +38,7 @@ public interface CustomerPaymentDetailRepo extends JpaRepository<CustomerPayment
         JOIN customer_account ca ON cp.customer_account_id = ca.id
         WHERE ca.customer_id = :customerId
         AND ca.is_active = 1
+        AND cp.status = 1
         AND cp.payment_status != 'UNPAID'
         ORDER BY cp.paid_date DESC, cpd.id DESC
         LIMIT :limit
