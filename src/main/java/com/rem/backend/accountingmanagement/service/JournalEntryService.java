@@ -683,12 +683,8 @@ public class JournalEntryService {
             throw new IllegalArgumentException("Invalid existing booking opening balance");
         }
         requireNoBookingJournal(booking, "BOOKING_OPENING_BALANCE");
-        double openingValue = outstandingAmount + historicalPaid;
-        if (!Double.isFinite(openingValue)) {
-            throw new IllegalArgumentException("Invalid existing booking opening balance");
-        }
-        if (openingValue <= 0) {
-            log.info("Existing booking {} has no opening balance; skipping opening journal entry",
+        if (outstandingAmount <= 0) {
+            log.info("Existing booking {} has no opening receivable; skipping opening journal entry",
                     booking.getId());
             return;
         }
@@ -696,8 +692,6 @@ public class JournalEntryService {
         try {
             ChartOfAccount customerReceivable =
                     journalUtilities.customerReceivable(booking.getOrganizationId());
-            ChartOfAccount undepositedFunds =
-                    journalUtilities.undepositedFunds(booking.getOrganizationId());
             ChartOfAccount ownerEquity =
                     journalUtilities.ownerCapitalEquity(booking.getOrganizationId());
 
@@ -709,9 +703,8 @@ public class JournalEntryService {
             journalEntry.setCustomerId(booking.getCustomerId());
             journalEntry.setProjectId(booking.getProjectId());
             journalEntry.setUnitId(booking.getUnitId());
-            journalEntry.setDescription("Opening balance for existing booking "
-                    + booking.getId() + " | Outstanding: " + outstandingAmount
-                    + " | Historical paid: " + historicalPaid);
+            journalEntry.setDescription("Opening receivable for existing booking "
+                    + booking.getId() + " | Outstanding amount: " + outstandingAmount);
             journalEntry.setStatus(JournalEntryStatus.POSTED);
             journalEntry.setCreatedBy(loggedInUser);
             journalEntry = saveJournalHeader(journalEntry);
@@ -725,21 +718,17 @@ public class JournalEntryService {
             debitReceivable.setDescription("Existing booking receivable, booking ID: " + booking.getId());
             entries.add(debitReceivable);
 
-            if (historicalPaid > 0) {
-                entries.add(buildEntry(journalEntry.getId(), undepositedFunds.getId(), historicalPaid, 0));
-            }
-
             JournalDetailEntry creditEquity = new JournalDetailEntry();
             creditEquity.setJournalEntryId(journalEntry.getId());
             creditEquity.setChartOfAccountId(ownerEquity.getId());
             creditEquity.setDebitAmount(0.0);
-            creditEquity.setCreditAmount(openingValue);
+            creditEquity.setCreditAmount(outstandingAmount);
             creditEquity.setDescription("Opening balance equity, booking ID: " + booking.getId());
             entries.add(creditEquity);
 
-            validateAndSave(entries, openingValue, openingValue);
-            log.info("Created opening balance journal entry {} for booking {} with amount {}",
-                    journalEntry.getId(), booking.getId(), openingValue);
+            validateAndSave(entries, outstandingAmount, outstandingAmount);
+            log.info("Created opening receivable journal entry {} for booking {} with amount {}",
+                    journalEntry.getId(), booking.getId(), outstandingAmount);
         } catch (Exception e) {
             log.error("Failed to create opening receivable journal entry for booking {}: {}",
                     booking.getId(), e.getMessage(), e);
@@ -754,6 +743,29 @@ public class JournalEntryService {
             throw new IllegalStateException("A " + referenceType + " journal already exists for booking "
                     + booking.getId());
         }
+    }
+
+    private BigDecimal getPreviouslyRecognizedHistoricalRefundLiability(Booking booking) {
+        ChartOfAccount refundLiability = journalUtilities.customerRefund(booking.getOrganizationId());
+        BigDecimal openingBalance = BigDecimal.ZERO;
+        for (JournalEntry source : journalEntryRepository.findAllByOrganizationIdAndBookingIdAndStatus(
+                booking.getOrganizationId(), booking.getId(), JournalEntryStatus.POSTED)) {
+            if (!"HISTORICAL_REFUND_OPENING".equals(source.getReferenceType())
+                    || source.getReversedByJournalId() != null) {
+                continue;
+            }
+            for (JournalDetailEntry detail : journalDetailEntryRepository.findAllByJournalEntryId(source.getId())) {
+                if (detail.getChartOfAccountId() == refundLiability.getId()) {
+                    openingBalance = openingBalance
+                            .add(BigDecimal.valueOf(detail.getCreditAmount()))
+                            .subtract(BigDecimal.valueOf(detail.getDebitAmount()));
+                }
+            }
+        }
+        if (openingBalance.signum() < 0) {
+            throw new IllegalStateException("Historical refund opening balance is invalid; reconcile the journal");
+        }
+        return openingBalance;
     }
 
 
@@ -1252,11 +1264,14 @@ public class JournalEntryService {
             ChartOfAccount originalCredit = booking.getBookingType() == BookingType.EXISTING
                     ? journalUtilities.ownerCapitalEquity(organizationId)
                     : journalUtilities.bookingRevenue(organizationId);
-            ChartOfAccount undepositedFunds = booking.getBookingType() == BookingType.EXISTING
-                    ? journalUtilities.undepositedFunds(organizationId) : null;
+            ChartOfAccount refundLiability = journalUtilities.customerRefund(organizationId);
+            if (!Double.isFinite(booking.getPaidAmount()) || booking.getPaidAmount() < 0) {
+                throw new IllegalArgumentException("Historical paid amount must be finite and non-negative");
+            }
+            BigDecimal historicalPaid = booking.getBookingType() == BookingType.EXISTING
+                    ? BigDecimal.valueOf(booking.getPaidAmount()) : BigDecimal.ZERO;
             BigDecimal recognizedCredit = BigDecimal.ZERO;
             BigDecimal receivableBalance = BigDecimal.ZERO;
-            BigDecimal historicalPaidRecognized = BigDecimal.ZERO;
             for (JournalEntry source : journalEntryRepository.findAllByOrganizationIdAndBookingIdAndStatus(
                     organizationId, booking.getId(), JournalEntryStatus.POSTED)) {
                 if (source.getReferenceType() != null
@@ -1277,32 +1292,37 @@ public class JournalEntryService {
                                 .add(BigDecimal.valueOf(detail.getDebitAmount()))
                                 .subtract(BigDecimal.valueOf(detail.getCreditAmount()));
                     }
-                    if (undepositedFunds != null
-                            && "BOOKING_OPENING_BALANCE".equals(source.getReferenceType())
-                            && detail.getChartOfAccountId() == undepositedFunds.getId()) {
-                        historicalPaidRecognized = historicalPaidRecognized
-                                .add(BigDecimal.valueOf(detail.getDebitAmount()))
-                                .subtract(BigDecimal.valueOf(detail.getCreditAmount()));
-                    }
                 }
-            }
-            BigDecimal unrecognizedHistoricalPaid = booking.getBookingType() == BookingType.EXISTING
-                    ? BigDecimal.valueOf(booking.getPaidAmount()).subtract(historicalPaidRecognized)
-                    : BigDecimal.ZERO;
-            if (unrecognizedHistoricalPaid.signum() < 0) {
-                throw new IllegalStateException(
-                        "Historical booking payments exceed the recognized opening balance; reconcile before cancellation");
             }
             BigDecimal paid = BigDecimal.valueOf(deposited);
             BigDecimal fees = BigDecimal.valueOf(totalFees);
-            BigDecimal refund = paid.subtract(fees);
-            if (recognizedCredit.signum() == 0 && receivableBalance.signum() == 0
-                    && paid.signum() == 0 && fees.signum() == 0) {
+            BigDecimal totalPaid = paid.add(historicalPaid);
+            BigDecimal refund = totalPaid.subtract(fees);
+            if (refund.signum() < 0) {
+                throw new IllegalArgumentException("Cancellation fees exceed total paid amount");
+            }
+
+            // Preserve prior manual opening-liability journals without reposting their liability.
+            BigDecimal previouslyRecognizedHistoricalRefund =
+                    booking.getBookingType() == BookingType.EXISTING
+                            ? getPreviouslyRecognizedHistoricalRefundLiability(booking)
+                            : BigDecimal.ZERO;
+            if (previouslyRecognizedHistoricalRefund.compareTo(historicalPaid) > 0) {
+                throw new IllegalStateException(
+                        "Previously recognized historical refund liability exceeds historical paid; reconcile before cancellation");
+            }
+            BigDecimal openingEquityAdjustment = historicalPaid.subtract(previouslyRecognizedHistoricalRefund);
+            BigDecimal refundLiabilityDelta = refund.subtract(previouslyRecognizedHistoricalRefund);
+            BigDecimal cancellationDebits = recognizedCredit.add(openingEquityAdjustment)
+                    .add(refundLiabilityDelta.negate().max(BigDecimal.ZERO));
+            BigDecimal cancellationCredits = receivableBalance.add(fees)
+                    .add(refundLiabilityDelta.max(BigDecimal.ZERO));
+            if (cancellationDebits.signum() == 0 && cancellationCredits.signum() == 0) {
                 return;
             }
-            if (recognizedCredit.signum() <= 0 || receivableBalance.signum() < 0 || refund.signum() < 0
-                    || recognizedCredit.add(unrecognizedHistoricalPaid)
-                    .compareTo(receivableBalance.add(paid)) != 0) {
+            if (recognizedCredit.signum() < 0 || receivableBalance.signum() < 0
+                    || recognizedCredit.compareTo(receivableBalance.add(paid)) != 0
+                    || cancellationDebits.compareTo(cancellationCredits) != 0) {
                 throw new IllegalStateException(
                         "Booking, receivable and payment journals do not reconcile; reconcile before cancellation");
             }
@@ -1322,11 +1342,19 @@ public class JournalEntryService {
             journalEntry.setCreatedBy(loggedInUser);
             journalEntry = saveJournalHeader(journalEntry);
             List<JournalDetailEntry> entries = new ArrayList<>();
-            entries.add(buildEntry(journalEntry.getId(), originalCredit.getId(),
-                    recognizedCredit.doubleValue(), 0));
-            if (unrecognizedHistoricalPaid.signum() > 0) {
-                entries.add(buildEntry(journalEntry.getId(), undepositedFunds.getId(),
-                        unrecognizedHistoricalPaid.doubleValue(), 0));
+            if (recognizedCredit.signum() > 0) {
+                entries.add(buildEntry(journalEntry.getId(), originalCredit.getId(),
+                        recognizedCredit.doubleValue(), 0));
+            }
+            if (openingEquityAdjustment.signum() > 0) {
+                ChartOfAccount historicalRefundAdjustment =
+                        journalUtilities.historicalCustomerRefundAdjustment(organizationId);
+                entries.add(buildEntry(journalEntry.getId(), historicalRefundAdjustment.getId(),
+                        openingEquityAdjustment.doubleValue(), 0));
+            }
+            if (refundLiabilityDelta.signum() < 0) {
+                entries.add(buildEntry(journalEntry.getId(), refundLiability.getId(),
+                        refundLiabilityDelta.negate().doubleValue(), 0));
             }
             if (receivableBalance.signum() > 0) {
                 entries.add(buildEntry(journalEntry.getId(), customerReceivable.getId(),
@@ -1336,11 +1364,11 @@ public class JournalEntryService {
                 entries.add(buildEntry(journalEntry.getId(),
                         journalUtilities.cancellationRevenue(organizationId).getId(), 0, fees.doubleValue()));
             }
-            if (refund.signum() > 0) {
+            if (refundLiabilityDelta.signum() > 0) {
                 entries.add(buildEntry(journalEntry.getId(),
-                        journalUtilities.customerRefund(organizationId).getId(), 0, refund.doubleValue()));
+                        refundLiability.getId(), 0, refundLiabilityDelta.doubleValue()));
             }
-            validateAndSave(entries, recognizedCredit.doubleValue(), recognizedCredit.doubleValue());
+            validateAndSave(entries, cancellationDebits.doubleValue(), cancellationCredits.doubleValue());
         } catch (Exception e) {
             throw new RuntimeException(
                     "Booking cancellation journal failed: " + e.getMessage(),

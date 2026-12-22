@@ -66,6 +66,7 @@ public class JournalUtilities {
     
     // ✅ EQUITY  / CAPITAL
     public static final String OWNER_CAPITAL_EQUITY = "EQT-OWNER-CAPITAL";
+    public static final String HISTORICAL_CUSTOMER_REFUND_ADJUSTMENT = "EQT-CUSTOMER-REFUND-OPENING-001";
     public static final String WITHDRAWL_EQUITY = "EQT-WITHDRAWAL";
     public static final String OPENING_VENDOR_BALANCE_EQUITY = "EQT-VENDOR-OPENING-BAL-001";
 
@@ -180,6 +181,10 @@ public class JournalUtilities {
 
     public ChartOfAccount ownerCapitalEquity(Long orgId) {
         return getByCode(orgId, OWNER_CAPITAL_EQUITY);
+    }
+
+    public ChartOfAccount historicalCustomerRefundAdjustment(Long orgId) {
+        return getByCode(orgId, HISTORICAL_CUSTOMER_REFUND_ADJUSTMENT);
     }
 
     public ChartOfAccount adjustmentExpense(Long orgId) {

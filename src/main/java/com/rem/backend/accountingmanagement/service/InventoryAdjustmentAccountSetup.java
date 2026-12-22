@@ -30,6 +30,9 @@ public class InventoryAdjustmentAccountSetup {
                 JournalUtilities.INVENTORY_ADJUSTMENT_GAIN);
         createAccount(organization, "EXPENSE", "INDIRECT EXPENSE", "Inventory Adjustment Loss",
                 JournalUtilities.INVENTORY_ADJUSTMENT_LOSS);
+        createAccount(organization, "EQUITY", "OPENING BALANCE ADJUSTMENTS",
+                "Historical Customer Refund Adjustment",
+                JournalUtilities.HISTORICAL_CUSTOMER_REFUND_ADJUSTMENT);
     }
 
     private void createAccount(Organization organization, String typeName, String categoryName,

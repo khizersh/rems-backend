@@ -104,7 +104,7 @@ public class BookingCancellationService {
     public Map<String, Object> cancelBooking(long bookingId, BookingCancellationRequest request , String loggedInUser) {
 
         double totalFees = 0;
-        double deposited = 0;
+        double actualCloudRemsReceipts = 0;
         List<CustomerPayableFeeDetail> feeDetails = new ArrayList<>();
 
 
@@ -140,22 +140,25 @@ public class BookingCancellationService {
             }
 
             List<CustomerPayment> payments = customerPaymentRepo.findByCustomerAccountId(customerAccount.getId());
-            double recordedPayments = payments.stream()
-                    .filter(payment -> payment.getPaymentStatus() != com.rem.backend.enums.PaymentStatus.UNPAID)
+            actualCloudRemsReceipts = payments.stream()
+                    .filter(payment -> payment.getPaymentStatus() == com.rem.backend.enums.PaymentStatus.PAID
+                            || payment.getPaymentStatus() == com.rem.backend.enums.PaymentStatus.PENDING)
+                    .filter(payment -> Double.isFinite(payment.getReceivedAmount())
+                            && payment.getReceivedAmount() > 0)
                     .map(payment -> java.math.BigDecimal.valueOf(payment.getReceivedAmount()))
                     .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add).doubleValue();
-            if (!Double.isFinite(recordedPayments) || recordedPayments < 0
+            double historicalPaid = booking.getBookingType() == com.rem.backend.enums.BookingType.EXISTING
+                    ? booking.getPaidAmount() : 0;
+            if (!Double.isFinite(actualCloudRemsReceipts) || actualCloudRemsReceipts < 0
                     || !Double.isFinite(booking.getPaidAmount()) || booking.getPaidAmount() < 0
                     || !Double.isFinite(customerAccount.getTotalPaidAmount())
                     || customerAccount.getTotalPaidAmount() < 0
-                    || (booking.getBookingType() == com.rem.backend.enums.BookingType.EXISTING
-                    && Math.abs(customerAccount.getTotalPaidAmount() - booking.getPaidAmount() - recordedPayments) > 0.01)
-                    || (booking.getBookingType() != com.rem.backend.enums.BookingType.EXISTING
-                    && Math.abs(customerAccount.getTotalPaidAmount() - recordedPayments) > 0.01)) {
+                    || Math.abs(customerAccount.getTotalPaidAmount()
+                    - historicalPaid - actualCloudRemsReceipts) > 0.01) {
                 throw new IllegalArgumentException(
                         "Customer payment history does not reconcile with the account; reconcile before cancellation");
             }
-            deposited = customerAccount.getTotalPaidAmount();
+            double totalPaid = historicalPaid + actualCloudRemsReceipts;
             paymentSchedule.setActive(false);
             paymentSchedule.setUpdatedBy(loggedInUser);
             paymentScheduleRepository.save(paymentSchedule);
@@ -169,7 +172,7 @@ public class BookingCancellationService {
                 if (fee == null || fee.getType() == null || !Double.isFinite(fee.getValue()) || fee.getValue() < 0) {
                     throw new IllegalArgumentException("Cancellation fee details are invalid");
                 }
-                double calculated = Utility.calculateFee(deposited, fee);
+                double calculated = Utility.calculateFee(totalPaid, fee);
                 if (!Double.isFinite(calculated) || calculated < 0) {
                     throw new IllegalArgumentException("Calculated cancellation fee is invalid");
                 }
@@ -187,11 +190,11 @@ public class BookingCancellationService {
                 feeDetails.add(detail);
 
             }
-            if (!Double.isFinite(totalFees) || totalFees > deposited) {
+            if (!Double.isFinite(totalFees) || totalFees > totalPaid) {
                 throw new IllegalArgumentException("Cancellation fees exceed the refundable customer payments");
             }
 
-            CustomerPayableDto customerPayableDto = buildCustomerPayableDto(booking, deposited, totalFees, request);
+            CustomerPayableDto customerPayableDto = buildCustomerPayableDto(booking, totalPaid, totalFees, request);
 
             CustomerPayable.map(customerPayable, customerPayableDto, booking);
             customerPayable.setFeeDetails(feeDetails);
@@ -217,7 +220,7 @@ public class BookingCancellationService {
             journalEntryService.createJournalEntryForBookingCancellation(
                     booking.getOrganizationId(),
                     booking,
-                    deposited,
+                    actualCloudRemsReceipts,
                     totalFees,
                     customerPayable.getId(),
                     loggedInUser
@@ -240,16 +243,16 @@ public class BookingCancellationService {
 
     }
 
-    private CustomerPayableDto buildCustomerPayableDto(Booking booking, double deposited, double totalFees,
+    private CustomerPayableDto buildCustomerPayableDto(Booking booking, double totalPaid, double totalFees,
                                                        BookingCancellationRequest request) {
 
-        double balance = deposited - totalFees;
+        double balance = totalPaid - totalFees;
 
         return CustomerPayableDto.builder()
                 .bookingId(booking.getId())
                 .customerId(booking.getCustomerId())
                 .unitId(booking.getUnitId())
-                .totalPayable(deposited)
+                .totalPayable(totalPaid)
                 .totalDeductions(totalFees)
                 .totalRefund(balance > 0 ? balance : 0)
                 .totalPaid(0)
