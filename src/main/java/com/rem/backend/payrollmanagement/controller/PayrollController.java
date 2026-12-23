@@ -45,8 +45,10 @@ public class PayrollController {
     public Map<String, Object> generateSingleSalarySlip(
             @PathVariable Long employeeId,
             @RequestParam Integer month,
-            @RequestParam Integer year) {
-        return payrollService.generateSingleSalarySlip(employeeId, month, year);
+            @RequestParam Integer year,
+            HttpServletRequest request) {
+        String loggedInUser = (String) request.getAttribute(LOGGED_IN_USER);
+        return payrollService.generateSingleSalarySlip(employeeId, month, year, loggedInUser);
     }
 
     // ======================== SALARY SLIPS ========================
@@ -111,7 +113,8 @@ public class PayrollController {
     }
 
     @PutMapping("/cancel/{payrollId}")
-    public Map<String, Object> cancelPayroll(@PathVariable Long payrollId) {
-        return payrollService.cancelPayroll(payrollId);
+    public Map<String, Object> cancelPayroll(@PathVariable Long payrollId, HttpServletRequest request) {
+        String loggedInUser = (String) request.getAttribute(LOGGED_IN_USER);
+        return payrollService.cancelPayroll(payrollId, loggedInUser);
     }
 }

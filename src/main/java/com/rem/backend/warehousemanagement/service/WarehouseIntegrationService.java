@@ -165,8 +165,10 @@ public class WarehouseIntegrationService {
             ValidationService.validate(loggedInUser, "Logged in user");
             validateExpenseItemRequest(request);
 
-            // Delete existing expense items for this expense
-            expenseItemRepository.deleteByExpenseId(request.getExpenseId());
+            if (!expenseItemRepository.findByExpenseId(request.getExpenseId()).isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Expense items have already been processed; replacing them requires a stock and journal reversal");
+            }
 
             // Parent expense is needed to capitalise stock purchases into the Stock Inventory account
             Expense expense = expenseRepo.findById(request.getExpenseId()).orElse(null);

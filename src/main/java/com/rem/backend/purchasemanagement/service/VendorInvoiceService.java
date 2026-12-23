@@ -98,9 +98,13 @@ public class VendorInvoiceService {
             }
 
             double calculatedTotal = 0;
+            Set<Long> seenGrnItemIds = new HashSet<>();
 
             for (VendorInvoiceItem invoiceItem : invoiceInput.getInvoiceItemList()) {
                 ValidationService.validate(invoiceItem.getGrnItemId(), "GRN Item Id");
+                if (!seenGrnItemIds.add(invoiceItem.getGrnItemId())) {
+                    throw new IllegalArgumentException("Duplicate invoice line for GRN Item: " + invoiceItem.getGrnItemId());
+                }
                 ValidationService.validate(invoiceItem.getQuantity(), "Quantity");
                 ValidationService.validate(invoiceItem.getRate(), "Rate");
 
@@ -412,9 +416,13 @@ public class VendorInvoiceService {
             }
 
             double calculatedTotal = 0;
+            Set<Long> seenGrnItemIds = new HashSet<>();
 
             for (VendorInvoiceItem invoiceItem : invoiceInput.getInvoiceItemList()) {
                 ValidationService.validate(invoiceItem.getGrnItemId(), "GRN Item Id");
+                if (!seenGrnItemIds.add(invoiceItem.getGrnItemId())) {
+                    throw new IllegalArgumentException("Duplicate invoice line for GRN Item: " + invoiceItem.getGrnItemId());
+                }
                 ValidationService.validate(invoiceItem.getQuantity(), "Quantity");
                 ValidationService.validate(invoiceItem.getRate(), "Rate");
 

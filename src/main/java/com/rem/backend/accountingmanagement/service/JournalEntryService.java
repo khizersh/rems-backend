@@ -3937,7 +3937,13 @@ public class JournalEntryService {
                     ? slip.getNetSalary().doubleValue()
                     : 0.0;
 
-            if (amount <= 0) return;
+            if (!Double.isFinite(amount) || amount <= 0) {
+                throw new IllegalArgumentException("Salary accrual amount must be greater than zero");
+            }
+            if (journalEntryRepository.existsByOrganizationIdAndReferenceTypeAndAdditionalReferenceIdAndStatus(
+                    slip.getOrganizationId(), "SALARY_SLIP", slip.getId(), JournalEntryStatus.POSTED)) {
+                return;
+            }
 
             double totalDebit = 0;
             double totalCredit = 0;
@@ -3998,6 +4004,24 @@ public class JournalEntryService {
                     e
             );
         }
+    }
+
+    @Transactional
+    public void reverseSalarySlipAccrual(SalarySlip slip, String loggedInUser) {
+        if (slip.getNetSalary() == null || slip.getNetSalary().signum() <= 0) {
+            return;
+        }
+        List<JournalEntry> originals = journalEntryRepository
+                .findAllByOrganizationIdAndReferenceTypeAndAdditionalReferenceId(
+                        slip.getOrganizationId(), "SALARY_SLIP", slip.getId());
+        List<JournalEntry> posted = originals.stream()
+                .filter(entry -> entry.getStatus() == JournalEntryStatus.POSTED)
+                .toList();
+        if (posted.size() != 1) {
+            throw new IllegalStateException("Expected exactly one posted salary accrual for slip " + slip.getId());
+        }
+        reversePostedJournal(posted.get(0).getId(), slip.getOrganizationId(), "SALARY_SLIP_REVERSAL",
+                "Reversal of salary slip #" + slip.getId() + ": " + loggedInUser, loggedInUser);
     }
 
 

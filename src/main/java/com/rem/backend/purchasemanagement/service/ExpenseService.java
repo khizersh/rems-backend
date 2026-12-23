@@ -456,7 +456,8 @@ public class ExpenseService {
             // ── PDC MODE: determine if this is a Post-Dated Cheque ──────────
             // PDC flow is triggered when paymentType == CHEQUE
 
-            if (expense.getProjectId() != null && expense.getProjectId() > 0l) {
+            boolean isPdc = expense.getPaymentType() != null && expense.getPaymentType().equals(PaymentType.CHEQUE);
+            if (!isPdc && expense.getProjectId() != null && expense.getProjectId() > 0l) {
                 Optional<Project> projectOptional = projectRepo.findById(expense.getProjectId());
                 if (!projectOptional.isPresent())
                     throw new IllegalArgumentException("Invalid Project!");
@@ -469,8 +470,6 @@ public class ExpenseService {
                 project.setUpdatedBy(loggedInUser);
                 projectRepo.save(project);
             }
-            boolean isPdc = expense.getPaymentType() != null && expense.getPaymentType().equals(PaymentType.CHEQUE);
-
             if (isPdc) {
                 // DELEGATE TO PDC SERVICE - DO NOT CREATE EXPENSE
                 // PDC validations

@@ -18,6 +18,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -78,6 +79,9 @@ public class PayrollService {
                 Optional<SalarySlip> existingSlip = salarySlipRepository.findByEmployeeIdAndSalaryMonthAndSalaryYear(
                         employee.getId(), month, year);
                 if (existingSlip.isPresent()) {
+                    if ("GENERATED".equals(existingSlip.get().getStatus())) {
+                        journalEntryService.createJournalEntryForSalarySlip(existingSlip.get(), loggedInUser);
+                    }
                     continue; // Skip if already generated
                 }
 
@@ -116,6 +120,9 @@ public class PayrollService {
 
                 // Net = Gross - Deductions + Net Amendments
                 BigDecimal netSalary = grossSalary.subtract(totalDeductions).add(netAmendments);
+                if (netSalary.signum() <= 0) {
+                    throw new IllegalArgumentException("Net salary must be greater than zero for employee " + employee.getId());
+                }
 
                 // Get department name
                 String departmentName = "";
@@ -177,6 +184,7 @@ public class PayrollService {
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, result);
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
@@ -185,8 +193,13 @@ public class PayrollService {
     /**
      * Generate salary slip for a single employee
      */
-    public Map<String, Object> generateSingleSalarySlip(Long employeeId, Integer month, Integer year) {
+    @Transactional
+    public Map<String, Object> generateSingleSalarySlip(
+            Long employeeId, Integer month, Integer year, String loggedInUser) {
         try {
+            if (loggedInUser == null || loggedInUser.isBlank()) {
+                throw new IllegalArgumentException("Logged-in user is required");
+            }
             Optional<Employee> optionalEmployee = employeeRepository.findById(employeeId);
             if (optionalEmployee.isEmpty()) {
                 return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Employee not found");
@@ -198,6 +211,9 @@ public class PayrollService {
             Optional<SalarySlip> existingSlip = salarySlipRepository.findByEmployeeIdAndSalaryMonthAndSalaryYear(
                     employeeId, month, year);
             if (existingSlip.isPresent()) {
+                if ("GENERATED".equals(existingSlip.get().getStatus())) {
+                    journalEntryService.createJournalEntryForSalarySlip(existingSlip.get(), loggedInUser);
+                }
                 return ResponseMapper.buildResponse(Responses.SUCCESS, existingSlip.get());
             }
 
@@ -229,6 +245,9 @@ public class PayrollService {
             BigDecimal netAmendments = totalAmendmentAdditions.subtract(totalAmendmentDeductions);
             BigDecimal grossSalary = basicSalary.add(totalAllowances);
             BigDecimal netSalary = grossSalary.subtract(totalDeductions).add(netAmendments);
+            if (netSalary.signum() <= 0) {
+                throw new IllegalArgumentException("Net salary must be greater than zero");
+            }
 
             String departmentName = "";
             if (employee.getDepartment() != null) {
@@ -254,6 +273,7 @@ public class PayrollService {
                     .build();
 
             SalarySlip saved = salarySlipRepository.save(slip);
+            journalEntryService.createJournalEntryForSalarySlip(saved, loggedInUser);
 
             // Build detailed response with breakdowns
             Map<String, Object> detail = new HashMap<>();
@@ -263,7 +283,11 @@ public class PayrollService {
             detail.put("amendments", amendments);
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, detail);
+        } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
@@ -338,14 +362,18 @@ public class PayrollService {
 
             SalarySlip slip = optional.get();
 
-            if ("PAID".equals(slip.getStatus())) {
-                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Salary slip is already marked as paid");
+            if (!"GENERATED".equals(slip.getStatus())) {
+                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Only generated salary slips can be paid");
             }
+            journalEntryService.createJournalEntryForSalarySlip(slip, paidBy);
 
             double paymentAmount = slip.getNetSalary() != null ? slip.getNetSalary().doubleValue() : 0.0;
+            if (!Double.isFinite(paymentAmount) || paymentAmount <= 0) {
+                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Salary payment must be greater than zero");
+            }
 
             OrganizationAccount orgAccount = organizationAccountRepo
-                    .findByIdAndOrganizationId(organizationAccountId, slip.getOrganizationId())
+                    .findByIdAndOrganizationIdForUpdate(organizationAccountId, slip.getOrganizationId())
                     .orElseThrow(() -> new IllegalArgumentException("Invalid organization account for this organization"));
 
             if (orgAccount.getTotalAmount() < paymentAmount) {
@@ -381,8 +409,10 @@ public class PayrollService {
             result.put("orgAccountBalance", newBalance);
             return ResponseMapper.buildResponse(Responses.SUCCESS, result);
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
@@ -408,9 +438,15 @@ public class PayrollService {
             double totalPayable = pendingSlips.stream()
                     .mapToDouble(s -> s.getNetSalary() != null ? s.getNetSalary().doubleValue() : 0.0)
                     .sum();
+            if (pendingSlips.stream().anyMatch(s -> s.getNetSalary() == null
+                    || !Double.isFinite(s.getNetSalary().doubleValue())
+                    || s.getNetSalary().signum() <= 0)) {
+                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER,
+                        "All generated salary slips must have a positive net salary");
+            }
 
             OrganizationAccount orgAccount = organizationAccountRepo
-                    .findByIdAndOrganizationId(organizationAccountId, organizationId)
+                    .findByIdAndOrganizationIdForUpdate(organizationAccountId, organizationId)
                     .orElseThrow(() -> new IllegalArgumentException("Invalid organization account for this organization"));
 
             if (orgAccount.getTotalAmount() < totalPayable) {
@@ -437,6 +473,7 @@ public class PayrollService {
 
             int paidCount = 0;
             for (SalarySlip slip : pendingSlips) {
+                journalEntryService.createJournalEntryForSalarySlip(slip, paidBy);
                 slip.setStatus("PAID");
                 slip.setPaidDate(LocalDateTime.now());
                 salarySlipRepository.save(slip);
@@ -457,8 +494,10 @@ public class PayrollService {
             result.put("orgAccountBalance", newBalance);
             return ResponseMapper.buildResponse(Responses.SUCCESS, result);
         } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
@@ -477,18 +516,22 @@ public class PayrollService {
         }
     }
 
-    /**
-     * Cancel a payroll run and remove all associated salary slips
-     */
+    /** Cancel unpaid accruals while retaining the salary-slip and journal history. */
     @Transactional
-    public Map<String, Object> cancelPayroll(Long payrollId) {
+    public Map<String, Object> cancelPayroll(Long payrollId, String loggedInUser) {
         try {
+            if (loggedInUser == null || loggedInUser.isBlank()) {
+                throw new IllegalArgumentException("Logged-in user is required");
+            }
             Optional<Payroll> optional = payrollRepository.findById(payrollId);
             if (optional.isEmpty()) {
                 return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Payroll not found");
             }
 
             Payroll payroll = optional.get();
+            if ("CANCELLED".equals(payroll.getStatus())) {
+                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, "Payroll is already cancelled");
+            }
 
             // Delete all salary slips for this payroll month
             List<SalarySlip> slips = salarySlipRepository.findByOrganizationIdAndSalaryMonthAndSalaryYear(
@@ -501,13 +544,21 @@ public class PayrollService {
                         "Cannot cancel payroll. Some salary slips are already marked as paid.");
             }
 
-            salarySlipRepository.deleteAll(slips);
+            for (SalarySlip slip : slips) {
+                if ("GENERATED".equals(slip.getStatus())) {
+                    journalEntryService.reverseSalarySlipAccrual(slip, loggedInUser);
+                    slip.setStatus("CANCELLED");
+                    salarySlipRepository.save(slip);
+                }
+            }
 
             payroll.setStatus("CANCELLED");
             payrollRepository.save(payroll);
 
-            return ResponseMapper.buildResponse(Responses.SUCCESS, "Payroll cancelled successfully. " + slips.size() + " salary slips removed.");
+            return ResponseMapper.buildResponse(Responses.SUCCESS,
+                    "Payroll cancelled successfully. " + slips.size() + " salary slips retained.");
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }

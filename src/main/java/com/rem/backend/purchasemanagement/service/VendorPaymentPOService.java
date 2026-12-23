@@ -24,6 +24,7 @@ import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.math.BigDecimal;
 import java.util.*;
 
 // new imports
@@ -160,8 +161,6 @@ public class VendorPaymentPOService {
             // ===========================
             updateConstructionAmountForDirectGrn(invoice, paymentAmount, loggedInUser);
 
-
-
 // ===========================
 // 8️⃣ Accounting Entry
 // ===========================
@@ -202,7 +201,29 @@ public class VendorPaymentPOService {
 
             double oldAmount = existing.getAmount() != null ? existing.getAmount() : 0.0;
             double newAmount = request.getAmount() != null ? request.getAmount() : 0.0;
+            if (!Double.isFinite(newAmount) || newAmount <= 0) {
+                throw new IllegalArgumentException("Payment amount must be greater than zero");
+            }
             double delta = newAmount - oldAmount; // positive => more deducted; negative => refund
+
+            VendorInvoice invoice = vendorInvoiceRepo.findById(existing.getInvoiceId())
+                    .orElseThrow(() -> new IllegalArgumentException("Invoice not found"));
+            if (!Objects.equals(existing.getOrgId(), invoice.getOrgId())) {
+                throw new IllegalArgumentException("Payment and invoice organizations do not match");
+            }
+            if (invoice.getTotalAmount() == null || !Double.isFinite(invoice.getTotalAmount())
+                    || invoice.getTotalAmount() < 0) {
+                throw new IllegalArgumentException("Invoice total is invalid");
+            }
+            BigDecimal invoicePaidAmount = BigDecimal.valueOf(
+                    invoice.getPaidAmount() != null ? invoice.getPaidAmount() : 0.0);
+            BigDecimal updatedPaidAmount = invoicePaidAmount
+                    .subtract(BigDecimal.valueOf(oldAmount))
+                    .add(BigDecimal.valueOf(newAmount));
+            if (updatedPaidAmount.signum() < 0
+                    || updatedPaidAmount.compareTo(BigDecimal.valueOf(invoice.getTotalAmount())) > 0) {
+                throw new IllegalArgumentException("Updated payments cannot exceed or fall below the invoice total");
+            }
 
             Long oldOrgAcctId = existing.getOrganizationAccountId();
             Long newOrgAcctId = request.getOrganizationAccountId();
@@ -211,11 +232,11 @@ public class VendorPaymentPOService {
             OrganizationAccount newOrgAcct = null;
 
             if (oldOrgAcctId != null && oldOrgAcctId != 0) {
-                oldOrgAcct = organizationAccountRepo.findById(oldOrgAcctId)
+                oldOrgAcct = organizationAccountRepo.findByIdAndOrganizationIdForUpdate(oldOrgAcctId, invoice.getOrgId())
                         .orElseThrow(() -> new IllegalArgumentException("Old organization account not found"));
             }
             if (newOrgAcctId != null && newOrgAcctId != 0) {
-                newOrgAcct = organizationAccountRepo.findById(newOrgAcctId)
+                newOrgAcct = organizationAccountRepo.findByIdAndOrganizationIdForUpdate(newOrgAcctId, invoice.getOrgId())
                         .orElseThrow(() -> new IllegalArgumentException("New organization account not found"));
             }
 
@@ -300,10 +321,7 @@ public class VendorPaymentPOService {
             vendorPaymentPORepo.save(existing);
 
             // adjust invoice paid/pending by delta
-            VendorInvoice invoice = vendorInvoiceRepo.findById(existing.getInvoiceId())
-                    .orElseThrow(() -> new IllegalArgumentException("Invoice not found"));
-
-            adjustInvoiceForUpdatedPayment(invoice, delta, loggedInUser);
+            adjustInvoiceForUpdatedPayment(invoice, updatedPaidAmount, loggedInUser);
 
 
             // ===========================
@@ -336,17 +354,20 @@ public class VendorPaymentPOService {
         }
     }
 
-    private void adjustInvoiceForUpdatedPayment(VendorInvoice invoice, double delta, String loggedInUser) {
-        double paid = invoice.getPaidAmount() != null ? invoice.getPaidAmount() : 0.0;
-        paid = paid + delta;
-        if (paid < 0) paid = 0.0;
-        double pending = invoice.getTotalAmount() - paid;
-        if (pending < 0) pending = 0.0;
+    private void adjustInvoiceForUpdatedPayment(
+            VendorInvoice invoice, BigDecimal paidAmount, String loggedInUser) {
+        BigDecimal pendingAmount = BigDecimal.valueOf(invoice.getTotalAmount()).subtract(paidAmount);
 
-        invoice.setPaidAmount(paid);
-        invoice.setPendingAmount(pending);
-        if (pending == 0.0) invoice.setStatus(InvoiceStatus.PAID);
-        else if (paid > 0.0) invoice.setStatus(InvoiceStatus.PARTIAL);
+        invoice.setPaidAmount(paidAmount.doubleValue());
+        invoice.setPendingAmount(pendingAmount.doubleValue());
+        if (pendingAmount.signum() == 0) {
+            invoice.setPendingAmount(0.0);
+            invoice.setStatus(InvoiceStatus.PAID);
+        } else if (paidAmount.signum() > 0) {
+            invoice.setStatus(InvoiceStatus.PARTIAL);
+        } else {
+            invoice.setStatus(InvoiceStatus.UNPAID);
+        }
 
         invoice.setUpdatedBy(loggedInUser);
         invoice.setUpdatedDate(LocalDateTime.now());
@@ -470,15 +491,14 @@ public class VendorPaymentPOService {
             }
 
             // Get the project to update - use directProjectId from GRN for DIRECT type
-            Long projectIdToUpdate = grn.getDirectProjectId();
-            if (projectIdToUpdate == null) {
+            if (grn.getDirectProjectId() == null) {
                 log.warn("GRN {} is DIRECT type but has no directProjectId, skipping construction amount update", grn.getId());
                 return;
             }
 
-            Project project = projectRepo.findById(projectIdToUpdate).orElse(null);
+            Project project = projectRepo.findById(grn.getDirectProjectId()).orElse(null);
             if (project == null) {
-                log.warn("Project {} not found for DIRECT GRN {}, skipping construction amount update", projectIdToUpdate, grn.getId());
+                log.warn("Project {} not found for DIRECT GRN {}, skipping construction amount update", grn.getDirectProjectId(), grn.getId());
                 return;
             }
 
@@ -500,4 +520,5 @@ public class VendorPaymentPOService {
             // Don't throw - allow payment to proceed even if construction update fails
         }
     }
+
 }
