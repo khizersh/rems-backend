@@ -4007,9 +4007,15 @@ public class JournalEntryService {
     }
 
     @Transactional
+    public boolean hasSalaryPayment(SalarySlip slip) {
+        return journalEntryRepository.existsByOrganizationIdAndReferenceTypeAndAdditionalReferenceId(
+                slip.getOrganizationId(), "SALARY_PAYMENT", slip.getId());
+    }
+
+    @Transactional
     public void reverseSalarySlipAccrual(SalarySlip slip, String loggedInUser) {
         if (slip.getNetSalary() == null || slip.getNetSalary().signum() <= 0) {
-            return;
+            throw new IllegalStateException("Salary accrual amount must be greater than zero");
         }
         List<JournalEntry> originals = journalEntryRepository
                 .findAllByOrganizationIdAndReferenceTypeAndAdditionalReferenceId(

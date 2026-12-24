@@ -88,6 +88,13 @@ public class PayrollController {
         return payrollService.markSalarySlipPaid(id, organizationAccountId, paidBy);
     }
 
+    @PutMapping("/salary-slip/cancel/{id}")
+    public Map<String, Object> cancelSalarySlip(
+            @PathVariable Long id, HttpServletRequest request) {
+        String loggedInUser = (String) request.getAttribute(LOGGED_IN_USER);
+        return payrollService.cancelSalarySlip(id, loggedInUser);
+    }
+
     @PutMapping("/salary-slips/mark-all-paid/{organizationId}")
     public Map<String, Object> markSalarySlipPaid(
             @PathVariable Long organizationId,

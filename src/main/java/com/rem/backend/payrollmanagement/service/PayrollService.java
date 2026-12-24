@@ -48,40 +48,34 @@ public class PayrollService {
      */
     @Transactional
     public Map<String, Object> processPayroll(ProcessPayrollRequest request , String loggedInUser) {
+        List<SalarySlip> generatedSlips = new ArrayList<>();
+        int employeesSkipped = 0;
         try {
             Long orgId = request.getOrganizationId();
             Integer month = request.getPayrollMonth();
             Integer year = request.getPayrollYear();
 
-            // Check if payroll already processed
-            boolean alreadyProcessed = payrollRepository.existsByOrganizationIdAndPayrollMonthAndPayrollYear(orgId, month, year);
-            if (alreadyProcessed) {
-                return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER,
-                        "Payroll already processed for " + month + "/" + year + ". Cancel existing payroll first.");
-            }
-
-            // Get all active employees
-            List<Employee> activeEmployees = employeeRepository.findByOrganizationIdAndStatus(orgId, "ACTIVE");
-
-            if (activeEmployees.isEmpty()) {
-                return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "No active employees found");
-            }
+            List<Employee> activeEmployees =
+                    employeeRepository.findByOrganizationIdAndStatusForUpdate(orgId, "ACTIVE");
 
             BigDecimal totalBasic = BigDecimal.ZERO;
             BigDecimal totalAllowancesSum = BigDecimal.ZERO;
             BigDecimal totalDeductionsSum = BigDecimal.ZERO;
             BigDecimal totalAmendmentsSum = BigDecimal.ZERO;
             BigDecimal totalNetSum = BigDecimal.ZERO;
-            List<SalarySlip> generatedSlips = new ArrayList<>();
 
             for (Employee employee : activeEmployees) {
+                if (!Objects.equals(employee.getOrganizationId(), orgId)
+                        || !"ACTIVE".equals(employee.getStatus())) {
+                    employeesSkipped++;
+                    continue;
+                }
+
                 // Check if slip already exists for this employee
                 Optional<SalarySlip> existingSlip = salarySlipRepository.findByEmployeeIdAndSalaryMonthAndSalaryYear(
                         employee.getId(), month, year);
                 if (existingSlip.isPresent()) {
-                    if ("GENERATED".equals(existingSlip.get().getStatus())) {
-                        journalEntryService.createJournalEntryForSalarySlip(existingSlip.get(), loggedInUser);
-                    }
+                    employeesSkipped++;
                     continue; // Skip if already generated
                 }
 
@@ -160,33 +154,55 @@ public class PayrollService {
                 totalNetSum = totalNetSum.add(netSalary);
             }
 
-            // Create payroll record
-            Payroll payroll = Payroll.builder()
-                    .organizationId(orgId)
-                    .payrollMonth(month)
-                    .payrollYear(year)
-                    .status("COMPLETED")
-                    .totalEmployees(generatedSlips.size())
-                    .totalBasicSalary(totalBasic)
-                    .totalAllowances(totalAllowancesSum)
-                    .totalDeductions(totalDeductionsSum)
-                    .totalAmendments(totalAmendmentsSum)
-                    .totalNetSalary(totalNetSum)
-                    .processedBy(request.getProcessedBy())
-                    .processedDate(LocalDateTime.now())
-                    .build();
-
-            Payroll savedPayroll = payrollRepository.save(payroll);
+            Optional<Payroll> existingPayroll = payrollRepository
+                    .findByOrganizationIdAndPayrollMonthAndPayrollYear(orgId, month, year);
+            Payroll savedPayroll = existingPayroll.orElse(null);
+            if (!generatedSlips.isEmpty()) {
+                if (savedPayroll == null) {
+                    savedPayroll = Payroll.builder()
+                            .organizationId(orgId)
+                            .payrollMonth(month)
+                            .payrollYear(year)
+                            .totalEmployees(0)
+                            .totalBasicSalary(BigDecimal.ZERO)
+                            .totalAllowances(BigDecimal.ZERO)
+                            .totalDeductions(BigDecimal.ZERO)
+                            .totalAmendments(BigDecimal.ZERO)
+                            .totalNetSalary(BigDecimal.ZERO)
+                            .build();
+                }
+                savedPayroll.setStatus("COMPLETED");
+                savedPayroll.setTotalEmployees(
+                        (savedPayroll.getTotalEmployees() != null ? savedPayroll.getTotalEmployees() : 0)
+                                + generatedSlips.size());
+                savedPayroll.setTotalBasicSalary(nz(savedPayroll.getTotalBasicSalary()).add(totalBasic));
+                savedPayroll.setTotalAllowances(nz(savedPayroll.getTotalAllowances()).add(totalAllowancesSum));
+                savedPayroll.setTotalDeductions(nz(savedPayroll.getTotalDeductions()).add(totalDeductionsSum));
+                savedPayroll.setTotalAmendments(nz(savedPayroll.getTotalAmendments()).add(totalAmendmentsSum));
+                savedPayroll.setTotalNetSalary(nz(savedPayroll.getTotalNetSalary()).add(totalNetSum));
+                savedPayroll.setProcessedBy(request.getProcessedBy());
+                savedPayroll.setProcessedDate(LocalDateTime.now());
+                savedPayroll = payrollRepository.save(savedPayroll);
+            }
 
             Map<String, Object> result = new HashMap<>();
             result.put("payroll", savedPayroll);
             result.put("salarySlips", generatedSlips);
+            result.put("newSalarySlipsGenerated", generatedSlips.size());
+            result.put("employeesSkipped", employeesSkipped);
+            result.put("errors", List.of());
 
             return ResponseMapper.buildResponse(Responses.SUCCESS, result);
         } catch (Exception e) {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
-            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
+            Map<String, Object> result = new HashMap<>();
+            result.put("payroll", null);
+            result.put("salarySlips", List.of());
+            result.put("newSalarySlipsGenerated", 0);
+            result.put("employeesSkipped", employeesSkipped);
+            result.put("errors", List.of(e.getMessage() != null ? e.getMessage() : "Payroll processing failed"));
+            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, result);
         }
     }
 
@@ -200,7 +216,7 @@ public class PayrollService {
             if (loggedInUser == null || loggedInUser.isBlank()) {
                 throw new IllegalArgumentException("Logged-in user is required");
             }
-            Optional<Employee> optionalEmployee = employeeRepository.findById(employeeId);
+            Optional<Employee> optionalEmployee = employeeRepository.findByIdForUpdate(employeeId);
             if (optionalEmployee.isEmpty()) {
                 return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Employee not found");
             }
@@ -355,7 +371,7 @@ public class PayrollService {
     @Transactional
     public Map<String, Object> markSalarySlipPaid(Long id, Long organizationAccountId, String paidBy) {
         try {
-            Optional<SalarySlip> optional = salarySlipRepository.findById(id);
+            Optional<SalarySlip> optional = salarySlipRepository.findByIdForUpdate(id);
             if (optional.isEmpty()) {
                 return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Salary slip not found");
             }
@@ -425,7 +441,9 @@ public class PayrollService {
     public Map<String, Object> markAllSlipsPaid(Long organizationId, Integer month, Integer year,
                                                 Long organizationAccountId, String paidBy) {
         try {
-            List<SalarySlip> slips = salarySlipRepository.findByOrganizationIdAndSalaryMonthAndSalaryYear(organizationId, month, year);
+            List<SalarySlip> slips =
+                    salarySlipRepository.findByOrganizationIdAndSalaryMonthAndSalaryYearForUpdate(
+                            organizationId, month, year);
 
             List<SalarySlip> pendingSlips = slips.stream()
                     .filter(s -> "GENERATED".equals(s.getStatus()))
@@ -534,8 +552,9 @@ public class PayrollService {
             }
 
             // Delete all salary slips for this payroll month
-            List<SalarySlip> slips = salarySlipRepository.findByOrganizationIdAndSalaryMonthAndSalaryYear(
-                    payroll.getOrganizationId(), payroll.getPayrollMonth(), payroll.getPayrollYear());
+            List<SalarySlip> slips =
+                    salarySlipRepository.findByOrganizationIdAndSalaryMonthAndSalaryYearForUpdate(
+                            payroll.getOrganizationId(), payroll.getPayrollMonth(), payroll.getPayrollYear());
 
             // Check if any slips are already paid
             boolean anyPaid = slips.stream().anyMatch(s -> "PAID".equals(s.getStatus()));
@@ -557,6 +576,36 @@ public class PayrollService {
 
             return ResponseMapper.buildResponse(Responses.SUCCESS,
                     "Payroll cancelled successfully. " + slips.size() + " salary slips retained.");
+        } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            e.printStackTrace();
+            return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
+        }
+    }
+
+    @Transactional
+    public Map<String, Object> cancelSalarySlip(Long salarySlipId, String loggedInUser) {
+        try {
+            if (loggedInUser == null || loggedInUser.isBlank()) {
+                throw new IllegalArgumentException("Logged-in user is required");
+            }
+
+            SalarySlip slip = salarySlipRepository.findByIdForUpdate(salarySlipId)
+                    .orElseThrow(() -> new IllegalArgumentException("Salary slip not found"));
+            if (!"GENERATED".equals(slip.getStatus())) {
+                throw new IllegalArgumentException("Only generated unpaid salary slips can be cancelled");
+            }
+            if (slip.getPaidDate() != null || journalEntryService.hasSalaryPayment(slip)) {
+                throw new IllegalArgumentException("A salary slip with a payment cannot be cancelled");
+            }
+
+            journalEntryService.reverseSalarySlipAccrual(slip, loggedInUser);
+            slip.setStatus("CANCELLED");
+            salarySlipRepository.save(slip);
+            return ResponseMapper.buildResponse(Responses.SUCCESS, slip);
+        } catch (IllegalArgumentException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return ResponseMapper.buildResponse(Responses.INVALID_PARAMETER, e.getMessage());
         } catch (Exception e) {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             e.printStackTrace();
@@ -669,5 +718,9 @@ public class PayrollService {
             e.printStackTrace();
             return ResponseMapper.buildResponse(Responses.SYSTEM_FAILURE, e.getMessage());
         }
+    }
+
+    private BigDecimal nz(BigDecimal amount) {
+        return amount != null ? amount : BigDecimal.ZERO;
     }
 }

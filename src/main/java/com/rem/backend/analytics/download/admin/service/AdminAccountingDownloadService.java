@@ -25,6 +25,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -285,6 +286,10 @@ public class AdminAccountingDownloadService {
         for (Map.Entry<String, List<ReportLine>> entry : byAccount.entrySet()) {
             String code = entry.getKey();
             String typeName = accountTypes.getOrDefault(code, "");
+            entry.getValue().sort(Comparator
+                    .comparing(ReportLine::getTransactionDate, Comparator.nullsFirst(Comparator.naturalOrder()))
+                    .thenComparing(ReportLine::getJournalEntryId,
+                            Comparator.nullsFirst(Comparator.naturalOrder())));
             double running = 0d;
             for (ReportLine line : entry.getValue()) {
                 running += AccountingDownloadSupport.naturalBalance(
