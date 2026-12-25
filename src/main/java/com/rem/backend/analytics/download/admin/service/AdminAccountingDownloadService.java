@@ -203,17 +203,40 @@ public class AdminAccountingDownloadService {
             throw new IllegalArgumentException("accountCode is required for account statement");
         }
         DateRange range = ReportingDateUtil.resolveRange(filter);
-        List<LedgerLineProjection> raw = downloadRepo.ledgerLines(
-                organizationId, range.getStart(), range.getEnd(), filter.getAccountCode());
+        List<LedgerLineProjection> raw = new ArrayList<>(downloadRepo.accountStatementLines(
+                organizationId, range.getStart(), range.getEnd(), filter.getAccountCode()));
+
+        raw.sort(Comparator
+                .comparing((LedgerLineProjection row) -> row.getTransactionDate() == null
+                                ? null : row.getTransactionDate().toLocalDate(),
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(LedgerLineProjection::getJournalEntryId,
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(LedgerLineProjection::getJournalDetailEntryId,
+                        Comparator.nullsFirst(Comparator.naturalOrder())));
+
+        var opening = downloadRepo.accountStatementOpeningBalance(
+                organizationId, range.getStart(), filter.getAccountCode());
+        double openingBalance = opening == null ? 0d
+                : AccountingDownloadSupport.naturalBalance(opening.getAccountType(),
+                        nz(opening.getTotalDebit()), nz(opening.getTotalCredit()));
 
         return buildLedgerReport(organizationId, AccountingReportType.ACCOUNT_STATEMENT, filter, range, raw,
-                filter.getAccountCode());
+                filter.getAccountCode(), openingBalance, true);
     }
 
     public FinancialStatementReport journalRegister(long organizationId, DownloadFilter filter) {
         DateRange range = ReportingDateUtil.resolveRange(filter);
-        List<LedgerLineProjection> raw = downloadRepo.journalRegisterLines(
-                organizationId, range.getStart(), range.getEnd());
+        List<LedgerLineProjection> raw = new ArrayList<>(downloadRepo.journalRegisterLines(
+                organizationId, range.getStart(), range.getEnd()));
+        raw.sort(Comparator
+                .comparing((LedgerLineProjection row) -> row.getTransactionDate() == null
+                                ? null : row.getTransactionDate().toLocalDate(),
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(LedgerLineProjection::getJournalEntryId,
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(LedgerLineProjection::getJournalDetailEntryId,
+                        Comparator.nullsFirst(Comparator.naturalOrder())));
 
         List<ReportLine> lines = new ArrayList<>();
         for (LedgerLineProjection row : raw) {
@@ -258,6 +281,18 @@ public class AdminAccountingDownloadService {
             DateRange range,
             List<LedgerLineProjection> raw,
             String scopeLabel) {
+        return buildLedgerReport(organizationId, type, filter, range, raw, scopeLabel, 0d, false);
+    }
+
+    private FinancialStatementReport buildLedgerReport(
+            long organizationId,
+            AccountingReportType type,
+            DownloadFilter filter,
+            DateRange range,
+            List<LedgerLineProjection> raw,
+            String scopeLabel,
+            double openingBalance,
+            boolean alreadyOrdered) {
 
         Map<String, List<ReportLine>> byAccount = new LinkedHashMap<>();
         Map<String, String> accountLabels = new LinkedHashMap<>();
@@ -286,11 +321,13 @@ public class AdminAccountingDownloadService {
         for (Map.Entry<String, List<ReportLine>> entry : byAccount.entrySet()) {
             String code = entry.getKey();
             String typeName = accountTypes.getOrDefault(code, "");
-            entry.getValue().sort(Comparator
-                    .comparing(ReportLine::getTransactionDate, Comparator.nullsFirst(Comparator.naturalOrder()))
-                    .thenComparing(ReportLine::getJournalEntryId,
-                            Comparator.nullsFirst(Comparator.naturalOrder())));
-            double running = 0d;
+            if (!alreadyOrdered) {
+                entry.getValue().sort(Comparator
+                        .comparing(ReportLine::getTransactionDate, Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparing(ReportLine::getJournalEntryId,
+                                Comparator.nullsFirst(Comparator.naturalOrder())));
+            }
+            double running = openingBalance;
             for (ReportLine line : entry.getValue()) {
                 running += AccountingDownloadSupport.naturalBalance(
                         typeName, nz(line.getDebit()), nz(line.getCredit()));

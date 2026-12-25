@@ -6,6 +6,8 @@ import java.time.LocalDateTime;
  * A single posted journal line for general ledger / account statement exports.
  */
 public interface LedgerLineProjection {
+    Long getJournalDetailEntryId();
+
     Long getJournalEntryId();
 
     LocalDateTime getTransactionDate();

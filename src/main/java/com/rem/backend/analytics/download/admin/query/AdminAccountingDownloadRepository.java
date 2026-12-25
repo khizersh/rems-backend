@@ -2,6 +2,7 @@ package com.rem.backend.analytics.download.admin.query;
 
 import com.rem.backend.accountingmanagement.entity.JournalDetailEntry;
 import com.rem.backend.analytics.download.admin.query.projection.LedgerLineProjection;
+import com.rem.backend.analytics.download.admin.query.projection.AccountOpeningBalanceProjection;
 import com.rem.backend.analytics.reporting.admin.query.projection.AccountSummaryProjection;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
@@ -94,6 +95,7 @@ public interface AdminAccountingDownloadRepository extends JpaRepository<Journal
     /** Posted journal lines for general ledger / account statement. */
     @Query(value = """
             SELECT je.id              AS journalEntryId,
+                   jd.id              AS journalDetailEntryId,
                    je.created_date    AS transactionDate,
                    je.reference_type  AS referenceType,
                    je.description     AS journalDescription,
@@ -122,9 +124,10 @@ public interface AdminAccountingDownloadRepository extends JpaRepository<Journal
             @Param("endDate") LocalDateTime endDate,
             @Param("accountCode") String accountCode);
 
-    /** All posted journal lines ordered by voucher date (journal register). */
+    /** Posted account statement lines ordered by calendar date, then journal and detail IDs. */
     @Query(value = """
             SELECT je.id              AS journalEntryId,
+                   jd.id              AS journalDetailEntryId,
                    je.created_date    AS transactionDate,
                    je.reference_type  AS referenceType,
                    je.description     AS journalDescription,
@@ -143,8 +146,62 @@ public interface AdminAccountingDownloadRepository extends JpaRepository<Journal
             JOIN account_type at        ON at.id = ac.account_type_id
             WHERE je.organization_id = :organizationId
               AND je.status = 'POSTED'
-              AND je.created_date BETWEEN :startDate AND :endDate
-            ORDER BY je.created_date, je.id, jd.id
+              AND DATE(je.created_date) BETWEEN DATE(:startDate) AND DATE(:endDate)
+              AND coa.code = :accountCode
+            ORDER BY DATE(je.created_date), je.id, jd.id
+            """, nativeQuery = true)
+    List<LedgerLineProjection> accountStatementLines(
+            @Param("organizationId") long organizationId,
+            @Param("startDate") LocalDateTime startDate,
+            @Param("endDate") LocalDateTime endDate,
+            @Param("accountCode") String accountCode);
+
+    /** Normal-side opening balance from all posted activity before the report's start date. */
+    @Query(value = """
+            SELECT at.name AS accountType,
+                   COALESCE(SUM(jd.debit_amount), 0) AS totalDebit,
+                   COALESCE(SUM(jd.credit_amount), 0) AS totalCredit
+            FROM journal_detail_entry jd
+            JOIN journal_entry je       ON je.id = jd.journal_entry_id
+            JOIN chart_of_account coa   ON coa.id = jd.chart_of_account_id
+            JOIN account_group ag       ON ag.id = coa.account_group_id
+            JOIN account_category ac    ON ac.id = ag.account_category_id
+            JOIN account_type at        ON at.id = ac.account_type_id
+            WHERE je.organization_id = :organizationId
+              AND je.status = 'POSTED'
+              AND DATE(je.created_date) < DATE(:startDate)
+              AND coa.code = :accountCode
+            GROUP BY at.name
+            """, nativeQuery = true)
+    AccountOpeningBalanceProjection accountStatementOpeningBalance(
+            @Param("organizationId") long organizationId,
+            @Param("startDate") LocalDateTime startDate,
+            @Param("accountCode") String accountCode);
+
+    /** Posted journal register lines ordered by calendar date, journal ID, and detail ID. */
+    @Query(value = """
+            SELECT je.id              AS journalEntryId,
+                   jd.id              AS journalDetailEntryId,
+                   je.created_date    AS transactionDate,
+                   je.reference_type  AS referenceType,
+                   je.description     AS journalDescription,
+                   jd.description     AS lineDescription,
+                   at.name            AS accountType,
+                   ac.name            AS accountCategory,
+                   coa.code           AS accountCode,
+                   coa.name           AS accountName,
+                   jd.debit_amount    AS debitAmount,
+                   jd.credit_amount   AS creditAmount
+            FROM journal_detail_entry jd
+            JOIN journal_entry je       ON je.id = jd.journal_entry_id
+            JOIN chart_of_account coa   ON coa.id = jd.chart_of_account_id
+            JOIN account_group ag       ON ag.id = coa.account_group_id
+            JOIN account_category ac    ON ac.id = ag.account_category_id
+            JOIN account_type at        ON at.id = ac.account_type_id
+            WHERE je.organization_id = :organizationId
+              AND je.status = 'POSTED'
+              AND DATE(je.created_date) BETWEEN DATE(:startDate) AND DATE(:endDate)
+            ORDER BY DATE(je.created_date), je.id, jd.id
             """, nativeQuery = true)
     List<LedgerLineProjection> journalRegisterLines(
             @Param("organizationId") long organizationId,
