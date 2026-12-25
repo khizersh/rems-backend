@@ -9,6 +9,7 @@ import jakarta.persistence.*;
 import lombok.Data;
 
 import java.time.LocalDateTime;
+import java.math.BigDecimal;
 
 
 @Entity
@@ -69,6 +70,15 @@ public class Booking {
 
     @Column(nullable = false, columnDefinition = "TINYINT(1) DEFAULT 0")
     private boolean bookingComplete = false;
+
+    @Transient
+    private BigDecimal costOfSalesRecognized;
+
+    @Transient
+    private BigDecimal costOfSalesReversed;
+
+    @Transient
+    private Long costOfSalesReversalJournalEntryId;
 
     @Transient
     private String projectName;

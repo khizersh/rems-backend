@@ -20,6 +20,7 @@ import com.rem.backend.organizationmanagement.entity.OrganizationAccount;
 import com.rem.backend.projectmanagement.entity.Project;
 import com.rem.backend.projectmanagement.entity.ProjectCost;
 import com.rem.backend.projectmanagement.entity.ProjectCostPayment;
+import com.rem.backend.projectmanagement.entity.UnitCostAllocation;
 import com.rem.backend.projectmanagement.enums.ProjectCostPaymentType;
 import com.rem.backend.purchasemanagement.repository.GrnItemsRepo;
 import com.rem.backend.purchasemanagement.repository.GrnRepo;
@@ -1844,6 +1845,35 @@ public class JournalEntryService {
         for (JournalDetailEntry entry : entries) {
             journalDetailEntryRepository.save(entry);
         }
+    }
+
+    @Transactional
+    public JournalEntry createUnitCostOfSalesJournal(UnitCostAllocation allocation, String loggedInUser) {
+        BigDecimal amount = allocation.getRecognizedCost();
+        if (amount == null || amount.signum() <= 0 || loggedInUser == null || loggedInUser.isBlank()) {
+            throw new IllegalArgumentException("A positive recognized cost and user are required");
+        }
+        ChartOfAccount costOfSales = journalUtilities.projectCostOfSales(allocation.getOrganizationId());
+        ChartOfAccount constructionInventory = journalUtilities.constructionInventory(allocation.getOrganizationId());
+
+        JournalEntry journal = new JournalEntry();
+        journal.setOrganizationId(allocation.getOrganizationId());
+        journal.setProjectId(allocation.getProjectId());
+        journal.setUnitId(allocation.getUnitId());
+        journal.setBookingId(allocation.getBookingId());
+        journal.setAdditionalReferenceId(allocation.getId());
+        journal.setReferenceType("UNIT_COST_OF_SALES");
+        journal.setCreatedDate(LocalDateTime.now());
+        journal.setDescription("Project cost of sales for booking #" + allocation.getBookingId());
+        journal.setStatus(JournalEntryStatus.POSTED);
+        journal.setCreatedBy(loggedInUser);
+        journal = saveJournalHeader(journal);
+
+        validateAndSave(List.of(
+                buildEntry(journal.getId(), costOfSales.getId(), amount.doubleValue(), 0),
+                buildEntry(journal.getId(), constructionInventory.getId(), 0, amount.doubleValue())),
+                amount.doubleValue(), amount.doubleValue());
+        return journal;
     }
 
     @Transactional

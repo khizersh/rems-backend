@@ -27,6 +27,7 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
 
     Page<Booking> findByOrganizationIdAndIsActiveTrue(Long organizationId, Pageable pageable);
     Page<Booking> findByProjectIdAndIsActiveTrue(Long projectId, Pageable pageable);
+    List<Booking> findAllByProjectIdAndIsActiveTrue(Long projectId);
     Page<Booking> findByFloorIdAndIsActiveTrue(Long projectId, Pageable pageable);
 
     Page<Booking> findByUnitIdAndIsActiveTrue(Long unitId, Pageable pageable);

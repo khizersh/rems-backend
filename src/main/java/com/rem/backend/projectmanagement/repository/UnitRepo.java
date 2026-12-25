@@ -2,22 +2,29 @@ package com.rem.backend.projectmanagement.repository;
 
 import com.rem.backend.projectmanagement.entity.Floor;
 import com.rem.backend.projectmanagement.entity.Unit;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Repository
 public interface UnitRepo extends JpaRepository<Unit, Long> {
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from Unit u where u.id = :unitId")
+    Optional<Unit> findByIdForUpdate(@Param("unitId") long unitId);
 
     Page<Unit> findByFloorId(long floorId, Pageable pageable);
     List<Unit> findByFloorId(long floorId);
+    List<Unit> findByFloorIdIn(List<Long> floorIds);
 
     int countByFloorId(Long floorId);
 

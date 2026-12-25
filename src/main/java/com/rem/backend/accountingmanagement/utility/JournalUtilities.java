@@ -40,6 +40,7 @@ public class JournalUtilities {
 
     // ✅ INVENTORY
     public static final String CONSTRUCTION_INVENTORY = "AST-INV-CONST-001";
+    public static final String PROJECT_COST_OF_SALES = "EXP-PROJECT-COGS-001";
     public static final String STOCK_INVENTORY = "AST-INV-STOCK-001";
     public static final String PROPERTY_INVENTORY = "AST-INV-PROPERTY-001";
     public static final String STANDALONE_PROPERTY_INVENTORY = "AST-STANDALONE-INV-PROPERTY-001";
@@ -230,6 +231,10 @@ public class JournalUtilities {
 
     public ChartOfAccount constructionInventory(Long orgId) {
         return getByCode(orgId, CONSTRUCTION_INVENTORY);
+    }
+
+    public ChartOfAccount projectCostOfSales(Long orgId) {
+        return getByCode(orgId, PROJECT_COST_OF_SALES);
     }
 
     public ChartOfAccount standAlonePropertyInventory(Long orgId) {

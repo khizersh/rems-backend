@@ -3,6 +3,7 @@ package com.rem.backend.projectmanagement.controller;
 import com.rem.backend.dto.project.ProjectPaginationRequest;
 import com.rem.backend.projectmanagement.entity.Project;
 import com.rem.backend.projectmanagement.service.ProjectService;
+import com.rem.backend.projectmanagement.service.UnitCostAllocationService;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.AllArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -22,10 +23,17 @@ import static com.rem.backend.usermanagement.utillity.JWTUtils.LOGGED_IN_USER;
 public class ProjectController {
 
     private final ProjectService projectService;
+    private final UnitCostAllocationService unitCostAllocationService;
 
     @GetMapping("/getProject/{id}")
     public Map getProjectById(@PathVariable long id){
         return projectService.getProjectById(id);
+    }
+
+    @GetMapping("/cost-allocation-preview/{projectId}/{organizationId}")
+    public Map<String, Object> getCostAllocationPreview(@PathVariable long projectId,
+                                                         @PathVariable long organizationId) {
+        return unitCostAllocationService.getProjectPreview(projectId, organizationId);
     }
 
     @GetMapping("/getAllProjectByOrg/{id}")

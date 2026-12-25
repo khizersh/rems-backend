@@ -4,6 +4,7 @@ import com.rem.backend.dto.unit.UnitDetails;
 import com.rem.backend.paymentschedulemanagement.entity.PaymentSchedule;
 import com.rem.backend.projectmanagement.entity.Unit;
 import com.rem.backend.projectmanagement.entity.Floor;
+import com.rem.backend.projectmanagement.entity.Project;
 import com.rem.backend.enums.PaymentPlanType;
 import com.rem.backend.enums.PaymentScheduleType;
 import com.rem.backend.paymentschedulemanagement.repository.PaymentScheduleRepository;
@@ -21,6 +22,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
+import java.math.BigDecimal;
 import java.util.Map;
 import java.util.Optional;
 import java.util.List;
@@ -165,6 +167,39 @@ public class UnitService {
     @Transactional
     public Map<String, Object> addOrUpdateUnit(Unit unit, String loggedInUser) {
         try {
+            if (unit.getFloorId() <= 0) {
+                throw new IllegalArgumentException("Floor id must be greater than zero");
+            }
+            Floor requestedFloor = floorRepo.findById(unit.getFloorId())
+                    .orElseThrow(() -> new IllegalArgumentException("Floor not found"));
+            Floor existingFloor = null;
+            if (unit.getId() > 0) {
+                Unit existing = unitRepo.findById(unit.getId())
+                        .orElseThrow(() -> new IllegalArgumentException("Unit not found"));
+                existingFloor = floorRepo.findById(existing.getFloorId())
+                        .orElseThrow(() -> new IllegalArgumentException("Unit floor not found"));
+                if (existingFloor.getProjectId() != requestedFloor.getProjectId()) {
+                    throw new IllegalArgumentException("Unit cannot be moved to a different project");
+                }
+            }
+            Project project = projectRepo.findByProjectIdAndIsActiveTrue(requestedFloor.getProjectId())
+                    .orElseThrow(() -> new IllegalArgumentException("Active project not found"));
+            projectRepo.findActiveForUpdate(project.getProjectId(), project.getOrganizationId())
+                    .orElseThrow(() -> new IllegalArgumentException("Active project not found"));
+
+            if (unit.getId() > 0) {
+                Unit existing = unitRepo.findByIdForUpdate(unit.getId())
+                        .orElseThrow(() -> new IllegalArgumentException("Unit not found"));
+                if (unit.getCostAllocationWeight() == null) {
+                    unit.setCostAllocationWeight(existing.getCostAllocationWeight() == null
+                            ? BigDecimal.ONE : existing.getCostAllocationWeight());
+                }
+            } else if (unit.getCostAllocationWeight() == null) {
+                unit.setCostAllocationWeight(BigDecimal.ONE);
+            }
+            if (unit.getCostAllocationWeight().signum() <= 0) {
+                throw new IllegalArgumentException("Cost allocation weight must be greater than zero");
+            }
 
             ValidationService.validate(unit.getSerialNo(), "unit serial no");
             ValidationService.validate(unit.getAmount(), "amount");

@@ -21,6 +21,7 @@ import com.rem.backend.paymentschedulemanagement.service.PaymentSchedulerService
 import com.rem.backend.projectmanagement.repository.FloorRepo;
 import com.rem.backend.projectmanagement.repository.ProjectRepo;
 import com.rem.backend.projectmanagement.repository.UnitRepo;
+import com.rem.backend.projectmanagement.service.UnitCostAllocationService;
 import com.rem.backend.usermanagement.entity.User;
 import com.rem.backend.usermanagement.repository.UserRepo;
 import com.rem.backend.utility.ResponseMapper;
@@ -55,6 +56,7 @@ public class BookingService {
     private final CustomerPaymentRepo customerPaymentRepo;
     private final UserRepo userRepo;
     private final JournalEntryService journalEntryService;
+    private final UnitCostAllocationService unitCostAllocationService;
 
 
     @Transactional
@@ -625,12 +627,40 @@ public class BookingService {
     public Map<String, Object> markBookingComplete(long bookingId, boolean bookingComplete, String loggedInUser) {
         try {
             ValidationService.validate(bookingId, "bookingId");
-            Optional<Booking> bookingOptional = bookingRepository.findById(bookingId);
+            Optional<Booking> bookingOptional = bookingRepository.findByIdForUpdate(bookingId);
             if (bookingOptional.isEmpty()) {
                 return ResponseMapper.buildResponse(Responses.NO_DATA_FOUND, "Booking not found");
             }
 
             Booking booking = bookingOptional.get();
+            if (!booking.isActive()) {
+                throw new IllegalArgumentException("Cancelled bookings cannot be completed or reopened");
+            }
+            Customer bookingCustomer = customerRepo.findById(booking.getCustomerId())
+                    .orElseThrow(() -> new IllegalArgumentException("Booking customer not found"));
+            if (bookingCustomer.getOrganizationId() == null
+                    || bookingCustomer.getOrganizationId() != booking.getOrganizationId()) {
+                throw new IllegalArgumentException("Booking customer does not belong to this organization");
+            }
+            if (booking.isBookingComplete() == bookingComplete) {
+                if (bookingComplete) {
+                    booking.setCostOfSalesRecognized(
+                            unitCostAllocationService.getActiveRecognizedCost(booking.getId()));
+                }
+                return ResponseMapper.buildResponse(Responses.SUCCESS, booking);
+            }
+
+            if (bookingComplete) {
+                var allocation = unitCostAllocationService.recognizeForCompletion(booking, loggedInUser);
+                booking.setCostOfSalesRecognized(allocation.getRecognizedCost());
+            } else {
+                var reversal = unitCostAllocationService.reverseForReopen(booking, loggedInUser);
+                if (reversal != null) {
+                    booking.setCostOfSalesRecognized(java.math.BigDecimal.ZERO);
+                    booking.setCostOfSalesReversed(reversal.reversedCost());
+                    booking.setCostOfSalesReversalJournalEntryId(reversal.journalEntryId());
+                }
+            }
             booking.setBookingComplete(bookingComplete);
             booking.setUpdatedBy(loggedInUser);
             booking.setUpdatedDate(java.time.LocalDateTime.now());

@@ -2,6 +2,7 @@ package com.rem.backend.organizationmanagement.service;
 
 import com.rem.backend.organizationmanagement.entity.Organization;
 import com.rem.backend.accountingmanagement.service.InventoryAdjustmentAccountSetup;
+import com.rem.backend.accountingmanagement.service.ProjectCostOfSalesAccountSetup;
 import com.rem.backend.organizationmanagement.repository.OrganizationRepo;
 import com.rem.backend.utility.ResponseMapper;
 import com.rem.backend.utility.Responses;
@@ -20,6 +21,7 @@ public class OrganizationService {
 
     private final OrganizationRepo organizationRepo;
     private final InventoryAdjustmentAccountSetup inventoryAdjustmentAccountSetup;
+    private final ProjectCostOfSalesAccountSetup projectCostOfSalesAccountSetup;
 
     public Map<String, Object> getOrganizationById(long id) {
         try {
@@ -52,6 +54,7 @@ public class OrganizationService {
             organization.setUpdatedBy(loggedInUser);
             Organization organizationSaved = organizationRepo.save(organization);
             inventoryAdjustmentAccountSetup.createForNewOrganization(organizationSaved);
+            projectCostOfSalesAccountSetup.createForNewOrganization(organizationSaved);
             return ResponseMapper.buildResponse(Responses.SUCCESS, organizationSaved);
         } catch (IllegalArgumentException e) {
             TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();

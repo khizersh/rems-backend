@@ -2,6 +2,7 @@ package com.rem.backend.bookingmanagement.service;
 
 import com.rem.backend.accountingmanagement.service.JournalEntryService;
 import com.rem.backend.bookingmanagement.repository.BookingRepository;
+import com.rem.backend.projectmanagement.service.UnitCostAllocationService;
 import com.rem.backend.customermanagement.repository.CustomerAccountRepo;
 import com.rem.backend.customermanagement.repository.CustomerPaymentRepo;
 import com.rem.backend.customermanagement.repository.CustomerPayableRepository;
@@ -40,6 +41,7 @@ import static com.rem.backend.enums.CustomerPayableStatus.PENDING;
 public class BookingCancellationService {
 
     private final BookingRepository bookingRepository;
+    private final UnitCostAllocationService unitCostAllocationService;
     private final CustomerAccountRepo customerAccountRepo;
     private final CustomerPaymentRepo customerPaymentRepo;
     private final CustomerPayableRepository customerPayableRepository;
@@ -117,6 +119,10 @@ public class BookingCancellationService {
             }
 
             Booking booking = bookingOptional.get();
+            if (unitCostAllocationService.hasActiveAllocation(booking.getId())) {
+                throw new IllegalArgumentException(
+                        "Reopen the completed booking to reverse Project Cost of Sales before cancellation");
+            }
 
 
             Optional<CustomerAccount> customerAccountOptional = customerAccountRepo

@@ -7,6 +7,7 @@ import jakarta.persistence.*;
 import lombok.Data;
 
 import java.io.Serializable;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 
@@ -39,6 +40,9 @@ public class Unit implements Serializable {
 
     @Column(nullable = true)
     private double additionalAmount = 0.0;
+
+    @Column(nullable = false, precision = 12, scale = 6)
+    private BigDecimal costAllocationWeight = BigDecimal.ONE;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
@@ -76,6 +80,9 @@ public class Unit implements Serializable {
 
     @PrePersist
     protected void onCreate() {
+        if (costAllocationWeight == null) {
+            costAllocationWeight = BigDecimal.ONE;
+        }
         this.createdDate = LocalDateTime.now();
         this.updatedDate = LocalDateTime.now();
     }
